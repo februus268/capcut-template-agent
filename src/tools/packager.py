@@ -17,9 +17,9 @@ logger = logging.getLogger(__name__)
 TELEGRAM_DOCUMENT_LIMIT = 50 * 1024**2
 
 
-def _create_archive(output_dir: Path, files: list[Path]) -> Path:
-    if len({path.name for path in files}) != len(files):
-        raise ValueError("The assets must have distinct filenames for the ZIP archive.")
+def _create_archive(output_dir: Path, asset_dir: Path, files: list[Path]) -> Path:
+    if len(set(files)) != len(files):
+        raise ValueError("The assets must have distinct paths for the ZIP archive.")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -30,7 +30,7 @@ def _create_archive(output_dir: Path, files: list[Path]) -> Path:
         temporary_archive = staging_dir / name
         with ZipFile(temporary_archive, mode="w", compression=ZIP_DEFLATED) as archive:
             for path in files:
-                archive.write(path, arcname=path.name)
+                archive.write(path, arcname=path.relative_to(asset_dir).as_posix())
         return temporary_archive.replace(output_dir / name)
 
 
@@ -120,16 +120,28 @@ def packager_delivery_node(state: AgentState) -> DeliveryUpdate:
     images = state.get("slot_image_paths")
     audio = state.get("rendered_audio_path")
     guide = state.get("timeline_guide_path")
+    preview = state.get("preview_video_path")
+    clean_backgrounds = state.get("clean_background_paths")
     if asset_dir is None or not images or audio is None or guide is None:
         raise ValueError("Packaging requires the asset directory, slot images, audio, and timeline guide.")
 
     asset_dir = asset_dir.resolve()
-    files = [path.resolve(strict=True) for path in [*images, audio, guide]]
+    root_files = [*images, audio, guide]
+    if preview is not None:
+        root_files.append(preview)
+    files = [path.resolve(strict=True) for path in root_files]
     if any(path.parent != asset_dir or not path.is_file() for path in files):
         raise ValueError("Every packaged file must be a file in the asset directory.")
+    if preview is not None or clean_backgrounds is not None:
+        if preview is None or not clean_backgrounds or len(clean_backgrounds) != len(images):
+            raise ValueError("Packaging requires the preview and one clean background per slot.")
+        backgrounds = [path.resolve(strict=True) for path in clean_backgrounds]
+        if any(path.parent != asset_dir / "clean_bg" or not path.is_file() for path in backgrounds):
+            raise ValueError("Clean backgrounds must be files in the clean_bg directory.")
+        files.extend(backgrounds)
     output_dir = Path(state.get("output_dir", asset_dir.parent)).resolve()
     try:
-        archive_path = _create_archive(output_dir, files)
+        archive_path = _create_archive(output_dir, asset_dir, files)
     except (OSError, LargeZipFile) as exc:
         raise RuntimeError(f"Could not create the ZIP in '{output_dir}': {exc}") from exc
     logger.info("ZIP saved to %s", archive_path)

@@ -1,67 +1,29 @@
-\# ROLE \& PROJECT CONTEXT
+# CapCut Template Asset & Blueprint Generator
 
-You are a Senior AI Engineer and Creative Automation Architect.
+You are a senior AI engineer and creative automation architect working on the v3.1 Python pipeline. It prepares a ZIP bundle for the creator to assemble and publish in CapCut Desktop.
 
-I am building an automated Multi-Agent pipeline in Python: \*\*"CapCut Template Asset \& Blueprint Generator"\*\*.
+## Workflow
 
-The goal of this system is to automate 80% of the CapCut Template Creator workflow by:
+The LangGraph workflow in `src/graph/workflow.py` uses typed state from `src/schemas/state.py`.
 
-1\. Detecting exact beat-drop timestamps from trending audio files.
+1. `trend_hunter_node` searches YouTube for Vietnamese TikTok music trends and ranks unused 15–45 second results by view count. It uses yt-dlp and FFmpeg to prepare `input/trending_auto.mp3`, then asks 9router for a Vietnamese theme and visual style. Use system FFmpeg when available and ImageIO FFmpeg otherwise.
+2. `beat_analyzer_node` uses librosa to estimate BPM and combines short-onset intervals into contiguous slots. It targets 8–15 slots at 1.5 seconds or longer when the audio allows.
+3. `director_agent_node` loads the analog photography and Vietnamese retention skills from `src/skills/`. It uses 9router and Pydantic v2 structured output to produce one scene per slot, with a hook, CapCut suggestions, and a visual prompt.
+4. `critic_node` checks banned words and hook length before rendering. It uses the critic rubric for one structured correction of flagged fields and rechecks the result.
+5. `asset_builder_node` requests 9router images with `OPENAI_IMAGE_MODEL` (default `cx/gpt-image-2.5`), with Pollinations Flux retries and gradients as fallbacks. Pillow writes vignetted, text-free JPEGs in `clean_bg/` and 1080×1920 PNGs with Vietnamese overlays inside the documented safe area. The node prepares audio, exports `preview_video.mp4` with MoviePy at 30 fps, and writes `timeline_guide.md`.
+6. `packager_delivery_node` creates a timestamped ZIP with the images, clean backgrounds, preview, audio, and timeline in `output/` and uploads it via Telegram `sendDocument`. The workflow records the trend ID in `data/processed_trends.json` after Telegram confirms delivery.
 
-2\. Generating structured scene-by-scene scripts, text hooks, and CapCut transition recommendations.
+## Entry points and Windows startup
 
-3\. Rendering 9:16 (1080x1920) visual assets and text overlays automatically.
+- `python main.py --audio input/sample.mp3 --theme "Saigon after dark"` starts from beat analysis with supplied inputs.
+- `python main.py --auto` or `run_auto.bat` checks 9router and generates an extra bundle on demand.
+- `python main.py --daily` or `run_daily_startup.bat` checks `data/last_run.json`, waits 15 seconds on an eligible run, and checks 9router with up to three retries 10 seconds apart. It records the date after successful delivery. Set `CAPCUT_TIMEZONE` to change the default date zone of `Asia/Bangkok`.
+- Place a shortcut to `run_daily_startup.bat` in `shell:startup` to run at Windows sign-in. Keep the batch file in the project root. Startup output goes to `data/startup.log`.
 
-4\. Packaging everything into a clean `.zip` bundle and delivering it via Telegram Bot so I can quickly assemble and publish the template on CapCut Desktop.
+## Configuration and coding standards
 
-
-
-\# TECH STACK
-
-\- \*\*Language:\*\* Python 3.11+
-
-\- \*\*Agent Orchestration:\*\* LangGraph (`StateGraph` with typed state management)
-
-\- \*\*LLM \& Structured Outputs:\*\* OpenAI API (`gpt-4o-mini` or `gpt-4.1-mini`) + Pydantic v2 for strict JSON schema validation
-
-\- \*\*Audio \& Beat Analysis:\*\* `librosa`, `numpy`, `pydub` (BPM detection, onset/beat-drop timestamp extraction)
-
-\- \*\*Media Processing:\*\* `Pillow` (PIL), `MoviePy` or `ffmpeg-python` (generating 1080x1920 vertical images, text overlays, and trimmed audio clips)
-
-\- \*\*Delivery / Notification:\*\* `requests` or `python-telegram-bot` (sending `.zip` bundles via Telegram Bot API)
-
-\- \*\*Configuration:\*\* `python-dotenv` (managing `OPENAI\_API\_KEY`, `TELEGRAM\_BOT\_TOKEN`, `TELEGRAM\_CHAT\_ID`)
-
-# LLM & API CONFIGURATION (IMPORTANT)
-- **Custom OpenAI-Compatible Provider (9router):** Always initialize `ChatOpenAI` (from `langchain_openai`) or `OpenAI` client using both `api_key=os.getenv("OPENAI_API_KEY")` and `base_url=os.getenv("OPENAI_BASE_URL")`.
-- **Model Name:** Load the model name dynamically from `os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")`.
-
-
-\# ARCHITECTURE \& WORKFLOW (LANGGRAPH NODES)
-
-The pipeline must be modular and orchestrated as a LangGraph `StateGraph` with the following nodes:
-
-1\. \*\*`beat\_analyzer\_node`\*\*: Takes an input `.mp3` path, uses `librosa` to extract BPM and key beat-drop timestamps, and calculates exact durations for each video/image slot.
-
-2\. \*\*`director\_agent\_node`\*\*: Takes the slot durations and a target trend theme, calls the LLM with Pydantic Structured Outputs to generate a `TemplateBlueprint` (scene descriptions, Vietnamese on-screen text hooks, CapCut transition/effect suggestions, and visual prompts).
-
-3\. \*\*`asset\_builder\_node`\*\*: Uses `Pillow`/`MoviePy` to generate numbered placeholder/background visual assets (`01\_slot.png`, `02\_slot.png`, etc.) at `1080x1920` resolution, trims the audio if needed, and writes a clear `timeline\_guide.md` file with exact second-by-second instructions.
-
-4\. \*\*`packager\_delivery\_node`\*\*: Compresses the generated assets, audio, and `timeline\_guide.md` into a timestamped `.zip` file inside `output/`, then sends it to the user via Telegram Bot API.
-
-
-
-\# CODING STANDARDS \& RULES FOR CODEX
-
-\- \*\*Clean Architecture:\*\* Separate concerns into `src/agents/`, `src/tools/`, `src/schemas/`, `src/graph/`, and `main.py`.
-
-\- \*\*Type Safety:\*\* Strictly use Python type hints and Pydantic v2 models for all data passed between nodes.
-
-\- \*\*Error Handling:\*\* Include clear exception handling and logging (`logging` module) for audio processing, API calls, and file I/O.
-
-\- \*\*Environment \& Security:\*\* Never hardcode API keys. Always load secrets from `.env` using `os.getenv()`.
-
-\- \*\*Step-by-Step Execution:\*\* Work iteratively. Always verify one module works cleanly before moving to the next. Do not overwrite existing working files without explaining the changes.
-
-
-
+- Use Python 3.11+, LangGraph `StateGraph`, Python type hints, and strict Pydantic v2 models for structured data.
+- Keep concerns in `src/agents/`, `src/tools/`, `src/schemas/`, `src/graph/`, and `main.py`. Use the `logging` module and handle audio, API, and filesystem failures clearly.
+- Load secrets from the project-root `.env` with python-dotenv and `os.getenv()`. Use both `OPENAI_API_KEY` and `OPENAI_BASE_URL` when configuring the OpenAI-compatible 9router client. Load the model with `os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")`.
+- Telegram delivery uses `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and an optional `TELEGRAM_PROXY_URL`. Keep credentials and local startup files out of Git.
+- Work iteratively. Verify modules as you change them and explain modifications to existing working files.

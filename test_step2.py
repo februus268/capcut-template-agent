@@ -4,6 +4,7 @@ import argparse
 import logging
 from pathlib import Path
 
+from src.agents.critic import critic_node
 from src.agents.director_agent import director_agent_node
 from src.schemas.state import AgentState
 from src.tools.beat_analyzer import beat_analyzer_node
@@ -27,7 +28,8 @@ def main() -> int:
     state: AgentState = {"audio_path": args.audio_path, "theme": args.theme}
     try:
         state.update(beat_analyzer_node(state))
-        result = director_agent_node(state)
+        state.update(director_agent_node(state))
+        result = critic_node(state)
     except (OSError, RuntimeError, ValueError) as exc:
         logger.error("%s", exc)
         return 1

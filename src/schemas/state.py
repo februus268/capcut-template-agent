@@ -4,7 +4,7 @@ from math import isclose
 from pathlib import Path
 from typing import Annotated, NotRequired, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from typing_extensions import TypedDict
 
 
@@ -49,6 +49,33 @@ class TemplateBlueprint(BaseModel):
     scenes: Annotated[list[SceneBlueprint], Field(min_length=1)]
 
 
+class TrendTrack(BaseModel):
+    """Metadata for a short YouTube result."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    video_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{11}$")]
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    view_count: Annotated[int, Field(ge=0)]
+    duration: Annotated[float, Field(ge=15, le=45)]
+
+
+class TrendCreative(BaseModel):
+    """Vietnamese theme and a consistent visual direction for a track."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    theme: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    visual_style: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class TrendHunterUpdate(TypedDict):
+    audio_path: Path
+    theme: str
+    visual_style: str
+    trend_track: TrendTrack
+
+
 class BeatAnalysisUpdate(TypedDict):
     bpm: float | None
     audio_duration: float
@@ -63,6 +90,8 @@ class DirectorUpdate(TypedDict):
 class AssetBuildUpdate(TypedDict):
     asset_dir: Path
     slot_image_paths: list[Path]
+    clean_background_paths: list[Path]
+    preview_video_path: Path
     rendered_audio_path: Path
     timeline_guide_path: Path
 
@@ -73,8 +102,10 @@ class DeliveryUpdate(TypedDict):
 
 
 class AgentState(TypedDict):
-    audio_path: str | Path
+    audio_path: NotRequired[str | Path]
     theme: NotRequired[str]
+    visual_style: NotRequired[str]
+    trend_track: NotRequired[TrendTrack]
     bpm: NotRequired[float | None]
     audio_duration: NotRequired[float]
     beat_drop_timestamps: NotRequired[list[float]]
@@ -83,6 +114,8 @@ class AgentState(TypedDict):
     output_dir: NotRequired[str | Path]
     asset_dir: NotRequired[Path]
     slot_image_paths: NotRequired[list[Path]]
+    clean_background_paths: NotRequired[list[Path]]
+    preview_video_path: NotRequired[Path]
     rendered_audio_path: NotRequired[Path]
     timeline_guide_path: NotRequired[Path]
     archive_path: NotRequired[Path]

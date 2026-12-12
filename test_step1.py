@@ -31,7 +31,7 @@ def main() -> int:
     print(f"BPM: {bpm:.2f}" if bpm is not None else "BPM: unavailable")
     print(f"Track duration: {result['audio_duration']:.6f} s")
     cuts = ", ".join(f"{time:.6f}" for time in result["beat_drop_timestamps"])
-    print(f"Strong-onset cuts (s): {cuts or 'none'}")
+    print(f"Cut times (s): {cuts or 'none'}")
     print("Slot       Start (s)      End (s)     Duration (s)")
     for slot in result["slots"]:
         print(

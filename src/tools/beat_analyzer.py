@@ -1,6 +1,7 @@
-"""Estimate tempo and choose clip boundaries from strong MP3 onsets."""
+"""Estimate tempo and build practical, beat-aligned MP3 clip slots."""
 
 import logging
+from math import ceil
 from pathlib import Path
 
 import librosa
@@ -12,42 +13,64 @@ from src.schemas.state import AgentState, BeatAnalysisUpdate, BeatSlot
 logger = logging.getLogger(__name__)
 
 ONSET_FRAME_SECONDS = 0.01
-MIN_SLOT_SECONDS = 0.4
+MIN_ANALYSIS_SECONDS = 0.4
+MIN_SLOT_SECONDS = 1.5
+MIN_TARGET_SLOTS = 8
+MAX_TARGET_SLOTS = 15
+TARGET_SLOT_SECONDS = 2.75
+CUT_SNAP_SECONDS = 0.35
 
 
 def _select_clip_cuts(
     onset_envelope: NDArray[np.floating],
+    beat_frames: NDArray[np.signedinteger],
     sample_rate: int,
     hop_length: int,
     sample_count: int,
-) -> list[float]:
+) -> list[int]:
+    min_slot_samples = ceil(MIN_SLOT_SECONDS * sample_rate)
+    target_count = max(MIN_TARGET_SLOTS, round(sample_count / (sample_rate * TARGET_SLOT_SECONDS)))
+    slot_count = min(target_count, MAX_TARGET_SLOTS, sample_count // min_slot_samples)
+    if slot_count <= 1:
+        return []
+
     onset_frames = librosa.onset.onset_detect(
         onset_envelope=onset_envelope, sr=sample_rate, hop_length=hop_length
     )
-    if not onset_frames.size:
+    if not onset_frames.size and not beat_frames.size:
         return []
 
     strengths = onset_envelope[onset_frames]
     # A percentile-based threshold is less sensitive to one unusually loud peak.
-    cutoff = 0.75 * np.percentile(strengths, 75)
-    strong_frames = onset_frames[strengths >= cutoff]
-    min_slot_samples = round(MIN_SLOT_SECONDS * sample_rate)
-    cuts: list[float] = []
+    cutoff = 0.75 * np.percentile(strengths, 75) if strengths.size else 0
+    anchors = (onset_frames[strengths >= cutoff] * hop_length, beat_frames * hop_length)
+    snap_distance = round(CUT_SNAP_SECONDS * sample_rate)
+    cuts: list[int] = []
     previous_cut = 0
-    for frame in strong_frames:
-        cut = int(frame) * hop_length
-        if cut - previous_cut >= min_slot_samples and sample_count - cut >= min_slot_samples:
-            cuts.append(cut / sample_rate)
-            previous_cut = cut
+    for index in range(1, slot_count):
+        earliest = previous_cut + min_slot_samples
+        latest = sample_count - (slot_count - index) * min_slot_samples
+        nominal = min(latest, max(earliest, round(index * sample_count / slot_count)))
+        cut = nominal
+        # Favor musical accents while reserving enough audio for every later slot.
+        for candidates in anchors:
+            nearby = candidates[
+                (candidates >= earliest) & (candidates <= latest)
+                & (np.abs(candidates - nominal) <= snap_distance)
+            ]
+            if nearby.size:
+                cut = int(nearby[np.abs(nearby - nominal).argmin()])
+                break
+        cuts.append(cut)
+        previous_cut = cut
     return cuts
 
 
 def beat_analyzer_node(state: AgentState) -> BeatAnalysisUpdate:
     """Analyze the MP3 at state["audio_path"] and return a LangGraph state update.
 
-    Beat-drop timestamps are strong onset estimates on a roughly 10 ms grid.
-    The slots span the full decoded track. If there are no suitable cuts, the
-    track is returned as one slot. A missing tempo estimate is reported as None.
+    Cuts favor nearby onsets and tracked beats. The slots span the full decoded
+    track. Very short tracks or tracks without detected rhythm use one slot.
     """
     audio_path = Path(state["audio_path"])
     if audio_path.suffix.lower() != ".mp3":
@@ -66,9 +89,8 @@ def beat_analyzer_node(state: AgentState) -> BeatAnalysisUpdate:
 
     audio_duration = samples.size / sample_rate
     bpm: float | None = None
-    beat_drop_timestamps: list[float] = []
-    # Tracks shorter than the minimum slot duration cannot contain a cut.
-    if audio_duration >= MIN_SLOT_SECONDS:
+    cut_samples: list[int] = []
+    if audio_duration >= MIN_ANALYSIS_SECONDS:
         try:
             hop_length = max(1, round(sample_rate * ONSET_FRAME_SECONDS))
             onset_envelope = librosa.onset.onset_strength(
@@ -79,21 +101,26 @@ def beat_analyzer_node(state: AgentState) -> BeatAnalysisUpdate:
             )
             if beat_frames.size >= 2:
                 bpm = float(np.asarray(tempo).item())
-            beat_drop_timestamps = _select_clip_cuts(
-                onset_envelope, sample_rate, hop_length, samples.size
+            cut_samples = _select_clip_cuts(
+                onset_envelope, beat_frames, sample_rate, hop_length, samples.size
             )
         except Exception as exc:
             raise RuntimeError(f"Could not analyze beats in '{audio_path}': {exc}") from exc
 
-    boundaries = [0.0, *beat_drop_timestamps, audio_duration]
+    boundaries = [0, *cut_samples, samples.size]
     slots = [
-        BeatSlot(index=index, start_time=start, end_time=end, duration=end - start)
+        BeatSlot(
+            index=index,
+            start_time=start / sample_rate,
+            end_time=end / sample_rate,
+            duration=(end - start) / sample_rate,
+        )
         for index, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:]), start=1)
     ]
-    logger.info("Found %d onset cuts and %d slots", len(beat_drop_timestamps), len(slots))
+    logger.info("Selected %d cuts across %d slots", len(cut_samples), len(slots))
     return {
         "bpm": bpm,
         "audio_duration": audio_duration,
-        "beat_drop_timestamps": beat_drop_timestamps,
+        "beat_drop_timestamps": [cut / sample_rate for cut in cut_samples],
         "slots": slots,
     }
