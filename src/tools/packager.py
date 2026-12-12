@@ -50,10 +50,30 @@ def _summary(state: AgentState, slot_count: int) -> str:
     return "\n".join(lines)
 
 
+def _request_error_details(error: requests.RequestException) -> str:
+    details = [type(error).__name__]
+    current: BaseException = error
+    seen = {id(current)}
+    while True:
+        cause = getattr(current, "reason", None) or current.__cause__ or current.__context__
+        if not isinstance(cause, BaseException) or id(cause) in seen:
+            break
+        seen.add(id(cause))
+        current = cause
+        details.append(type(current).__name__)
+        for name, label in (("winerror", "Windows error"), ("errno", "errno")):
+            code = getattr(current, name, None)
+            if isinstance(code, int):
+                details[-1] += f", {label} {code}"
+                break
+    return " → ".join(details)
+
+
 def _send_document(archive_path: Path, caption: str) -> int:
     load_dotenv(Path(__file__).resolve().parents[2] / ".env")
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    proxy_url = os.getenv("TELEGRAM_PROXY_URL", "").strip()
     if not token or not chat_id:
         raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.")
     if archive_path.stat().st_size > TELEGRAM_DOCUMENT_LIMIT:
@@ -65,12 +85,15 @@ def _send_document(archive_path: Path, caption: str) -> int:
                 f"https://api.telegram.org/bot{token}/sendDocument",
                 data={"chat_id": chat_id, "caption": caption},
                 files={"document": (archive_path.name, document, "application/zip")},
-                timeout=(10, 120),
+                timeout=60,
+                proxies={"https": proxy_url} if proxy_url else None,
                 allow_redirects=False,
             )
     except requests.RequestException as exc:
-        # Request exceptions can include the URL, which contains the bot token.
-        raise RuntimeError(f"Telegram request failed ({type(exc).__name__}).") from None
+        # Raw exception text may contain the bot token or proxy credentials.
+        details = _request_error_details(exc)
+        route = "configured Telegram proxy" if proxy_url else "default network route"
+        raise RuntimeError(f"Telegram upload failed via the {route} ({details}).") from None
 
     try:
         payload = response.json()

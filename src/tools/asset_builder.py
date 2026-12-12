@@ -1,17 +1,23 @@
-"""Render CapCut placeholders, prepare the audio and write the timeline guide."""
+"""Render CapCut slot images, prepare the audio and write the timeline guide."""
 
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
 from html import escape
+from io import BytesIO
 from math import isclose
 from pathlib import Path
 from shutil import copyfile, rmtree
 from tempfile import mkdtemp
 from unicodedata import normalize
+from urllib.parse import quote
 
+import requests
 import soundfile as sf
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from src.schemas.state import AgentState, AssetBuildUpdate, BeatSlot, TemplateBlueprint
+from src.schemas.state import AgentState, AssetBuildUpdate, BeatSlot, SceneBlueprint, TemplateBlueprint
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +25,12 @@ SLOT_SIZE = (1080, 1920)
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
 TEXT_WIDTH = 840
 TEXT_HEIGHT = 306
+CLASSIC_IMAGE_URL = "https://image.pollinations.ai/prompt/"
+AUTHENTICATED_IMAGE_URL = "https://gen.pollinations.ai/image/"
+IMAGE_MODEL = "black-forest-labs/flux.1-schnell"
+IMAGE_TIMEOUT = (3.05, 20)
+MAX_IMAGE_WORKERS = 3
+MAX_IMAGE_BYTES = 12 * 1024**2
 PALETTES = (
     ("#466783", "#111924"),
     ("#615374", "#1B1425"),
@@ -49,32 +61,94 @@ def _wrap_hook(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFon
     return "\n".join([*lines, line])
 
 
+def _fetch_background(scene: SceneBlueprint, api_key: str) -> Image.Image | None:
+    prompt = f"{scene.visual_prompt.strip()}\nCinematic vertical 9:16 background, without text or logos."
+    params: dict[str, str | int] = {"width": SLOT_SIZE[0], "height": SLOT_SIZE[1], "nologo": "true"}
+    headers = {"Accept": "image/*"}
+    endpoint = CLASSIC_IMAGE_URL
+    if api_key:
+        endpoint = AUTHENTICATED_IMAGE_URL
+        params["model"] = IMAGE_MODEL
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        with requests.get(
+            endpoint + quote(prompt, safe=""),
+            params=params,
+            headers=headers,
+            timeout=IMAGE_TIMEOUT,
+            stream=True,
+        ) as response, BytesIO() as payload:
+            response.raise_for_status()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if payload.tell() + len(chunk) > MAX_IMAGE_BYTES:
+                    raise ValueError("Image response is too large.")
+                payload.write(chunk)
+            payload.seek(0)
+            with Image.open(payload, formats=("JPEG", "PNG", "WEBP")) as source:
+                ImageOps.exif_transpose(source, in_place=True)
+                with source.convert("RGB") as rgb:
+                    return ImageOps.fit(rgb, SLOT_SIZE, method=Image.Resampling.LANCZOS)
+    except requests.RequestException as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        reason = f"HTTP {status}" if status is not None else type(exc).__name__
+    except (OSError, ValueError, Image.DecompressionBombError):
+        reason = "unusable image response"
+
+    logger.warning("Slot %d uses a gradient background (%s)", scene.slot_index, reason)
+    return None
+
+
+def _draw_hook(
+    image: Image.Image, scene: SceneBlueprint, base_font: ImageFont.FreeTypeFont
+) -> None:
+    draw = ImageDraw.Draw(image)
+    hook = normalize("NFC", scene.text_hook_vi)
+    for size in range(92, 31, -4):
+        font = base_font.font_variant(size=size)
+        text = _wrap_hook(draw, hook, font)
+        spacing = size // 5
+        left, top, right, bottom = draw.multiline_textbbox(
+            (0, 0), text, font=font, align="center", spacing=spacing
+        )
+        if right - left <= TEXT_WIDTH and bottom - top <= TEXT_HEIGHT:
+            break
+    else:
+        raise ValueError(f"The text hook for slot {scene.slot_index} is too long for the overlay.")
+
+    x = (image.width - left - right) / 2
+    y = (image.height - top - bottom) / 2
+    with Image.new("L", image.size) as shadow:
+        ImageDraw.Draw(shadow).multiline_text(
+            (x, y + 5), text, font=font, fill=230, align="center", spacing=spacing, stroke_width=3
+        )
+        with shadow.filter(ImageFilter.GaussianBlur(radius=5)) as blurred:
+            image.paste((0, 0, 0), (0, 0, *image.size), blurred)
+    draw.multiline_text(
+        (x, y), text, font=font, fill="#FAF8F2", align="center", spacing=spacing,
+        stroke_width=1, stroke_fill="#202025",
+    )
+
+
 def _render_slot(
     path: Path,
-    index: int,
-    hook: str,
+    scene: SceneBlueprint,
     gradient: Image.Image,
+    vignette: Image.Image,
     base_font: ImageFont.FreeTypeFont,
-) -> None:
-    top_color, bottom_color = PALETTES[(index - 1) % len(PALETTES)]
-    with ImageOps.colorize(gradient, black=top_color, white=bottom_color) as image:
-        draw = ImageDraw.Draw(image)
-        for size in range(92, 31, -4):
-            font = base_font.font_variant(size=size)
-            text = _wrap_hook(draw, normalize("NFC", hook), font)
-            spacing = size // 5
-            left, top, right, bottom = draw.multiline_textbbox(
-                (0, 0), text, font=font, align="center", spacing=spacing
-            )
-            if right - left <= TEXT_WIDTH and bottom - top <= TEXT_HEIGHT:
-                x = (SLOT_SIZE[0] - left - right) / 2
-                y = SLOT_SIZE[1] * 0.70 - (top + bottom) / 2
-                draw.multiline_text(
-                    (x, y), text, font=font, fill="#FAF8F2", align="center", spacing=spacing
-                )
-                image.save(path)
-                return
-    raise ValueError(f"The text hook for slot {index} is too long for the overlay.")
+    api_key: str,
+) -> bool:
+    image = _fetch_background(scene, api_key)
+    generated = image is not None
+    if image is None:
+        top_color, bottom_color = PALETTES[(scene.slot_index - 1) % len(PALETTES)]
+        image = ImageOps.colorize(gradient, black=top_color, white=bottom_color)
+    with image:
+        if generated:
+            image.paste((0, 0, 0), (0, 0, *image.size), vignette)
+        _draw_hook(image, scene, base_font)
+        image.save(path, optimize=True)
+    return generated
 
 
 def _prepare_audio(source: Path, asset_dir: Path, start: float, end: float) -> Path:
@@ -184,10 +258,25 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         )
         width = max(2, len(str(slots[-1].index)))
         image_paths = [asset_dir / f"{slot.index:0{width}d}_slot.png" for slot in slots]
+        load_dotenv(DEFAULT_OUTPUT_DIR.parent / ".env")
+        api_key = os.getenv("POLLINATIONS_API_KEY", "").strip()
         font = _load_overlay_font()
-        with Image.linear_gradient("L").resize(SLOT_SIZE) as gradient:
-            for scene, image_path in zip(blueprint.scenes, image_paths, strict=True):
-                _render_slot(image_path, scene.slot_index, scene.text_hook_vi, gradient, font)
+        with (
+            Image.linear_gradient("L").resize(SLOT_SIZE) as gradient,
+            Image.radial_gradient("L").resize(SLOT_SIZE).point(
+                lambda tone: 36 + 73 * tone // 255
+            ) as vignette,
+            ThreadPoolExecutor(max_workers=MAX_IMAGE_WORKERS) as executor,
+        ):
+            jobs = [
+                executor.submit(_render_slot, path, scene, gradient, vignette, font, api_key)
+                for path, scene in zip(image_paths, blueprint.scenes, strict=True)
+            ]
+            generated_count = sum(job.result() for job in jobs)
+        logger.info(
+            "Rendered %d AI backgrounds and %d gradient fallbacks",
+            generated_count, len(slots) - generated_count,
+        )
         guide_path = asset_dir / "timeline_guide.md"
         _write_guide(guide_path, audio_path, slots, image_paths, blueprint)
     except Exception as exc:
