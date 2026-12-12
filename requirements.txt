@@ -1,0 +1,12 @@
+langgraph
+langchain-openai
+pydantic>=2,<3
+librosa>=0.11,<0.12
+soundfile>=0.12.1
+numpy
+pydub
+pillow
+moviepy
+requests
+python-dotenv
+typing-extensions>=4.6
