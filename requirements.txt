@@ -12,6 +12,7 @@ requests
 python-dotenv
 typing-extensions>=4.6
 yt-dlp[default]
+playwright
 imageio-ffmpeg
 filelock
 tzdata

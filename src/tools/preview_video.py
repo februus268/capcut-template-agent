@@ -10,13 +10,14 @@ from moviepy import AudioFileClip, VideoClip
 from numpy.typing import NDArray
 from PIL import Image
 
-from src.schemas.state import BeatSlot
+from src.schemas.state import MOTION_ARCHETYPES, BeatSlot, TemplateArchetype
 
 PREVIEW_FPS = 30
 
 
 def render_preview(
-    path: Path, image_paths: list[Path], slots: list[BeatSlot], audio_path: Path
+    path: Path, image_paths: list[Path], slots: list[BeatSlot], audio_path: Path,
+    *, archetype: TemplateArchetype = "hook_only",
 ) -> None:
     origin = slots[0].start_time
     starts = [slot.start_time - origin for slot in slots]
@@ -33,12 +34,24 @@ def render_preview(
     def frame_at(timestamp: float) -> NDArray[np.uint8]:
         index = bisect_right(starts, timestamp) - 1
         image = load_image(index)
-        progress = min(1.0, (timestamp - starts[index]) / slots[index].duration)
+        offset = timestamp - starts[index]
+        progress = min(1.0, offset / slots[index].duration)
         zoom = 1.0 + 0.05 * progress**2 * (3.0 - 2.0 * progress)
+        flash = 0.0
+        if (
+            index > 0 and archetype in MOTION_ARCHETYPES
+            and (archetype == "ai_video_motion" or index % 2 == 1)
+        ):
+            zoom += 0.09 * max(0.0, 1.0 - offset / 0.20)**2
+            flash = 0.55 * max(0.0, 1.0 - offset * PREVIEW_FPS / 2.0)
         left = image.width * (1.0 - 1.0 / zoom) / 2.0
         top = image.height * (1.0 - 1.0 / zoom) / 2.0
         box = (left, top, image.width - left, image.height - top)
         with image.transform(image.size, Image.Transform.EXTENT, box, Image.Resampling.BICUBIC) as frame:
+            if flash:
+                lut = [round(tone * (1.0 - flash) + 255 * flash) for tone in range(256)]
+                with frame.point(lut * 3) as flashed:
+                    return np.array(flashed)
             return np.array(frame)
 
     with AudioFileClip(str(audio_path)) as audio, VideoClip(frame_at, duration=video_duration) as video:

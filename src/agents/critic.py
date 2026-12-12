@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from typing import Annotated, Literal
-from unicodedata import normalize
+from unicodedata import combining, normalize
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -18,6 +18,10 @@ BANNED_TERMS = re.compile(
     r"\b(?:8[\s-]*k|hyper[\s-]*realistic|octane[\s-]+render(?:ing)?|digital[\s-]+art|3[\s-]*d)\b",
     re.IGNORECASE,
 )
+BANNED_COPY = re.compile(
+    r"\b(?:hanh trinh|toa sang|ky niem ua ve|kham pha|chua lanh tam hon"
+    r"|cham vao cam xuc|moi khoanh khac la mot cau chuyen)\b"
+)
 
 CreativeField = Literal["visual_prompt", "text_hook_vi"]
 
@@ -26,19 +30,22 @@ class SceneRevision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     slot_index: Annotated[int, Field(ge=1)]
-    visual_prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-    text_hook_vi: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    visual_prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None
+    text_hook_vi: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None
 
 
 class BlueprintRevision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    scenes: Annotated[list[SceneRevision], Field(min_length=1)]
+    scenes: list[SceneRevision]
 
 
 def _violations(blueprint: TemplateBlueprint) -> dict[int, dict[CreativeField, str]]:
     findings: dict[int, dict[CreativeField, str]] = {}
-    for scene in blueprint.scenes:
+    has_archetype = "archetype" in blueprint.model_fields_set
+    hook_only = has_archetype and blueprint.archetype == "hook_only"
+    max_words = 8 if hook_only else MAX_HOOK_WORDS
+    for position, scene in enumerate(blueprint.scenes):
         issues: dict[CreativeField, str] = {}
         prompt = normalize("NFKC", scene.visual_prompt)
         terms = BANNED_TERMS.findall(prompt)
@@ -46,22 +53,33 @@ def _violations(blueprint: TemplateBlueprint) -> dict[int, dict[CreativeField, s
             issues["visual_prompt"] = "Missing visual prompt"
         elif terms:
             issues["visual_prompt"] = f"Banned wording ({', '.join(dict.fromkeys(terms))})"
-        words = sum(
-            any(char.isalnum() for char in token)
-            for token in normalize("NFKC", scene.text_hook_vi).split()
-        )
-        if not 1 <= words <= MAX_HOOK_WORDS:
-            issues["text_hook_vi"] = f"{words} words (allowed range 1–{MAX_HOOK_WORDS})"
+        hook = normalize("NFKC", scene.text_hook_vi).strip()
+        if hook:
+            words = sum(any(char.isalnum() for char in token) for token in hook.split())
+            plain_hook = "".join(
+                char for char in normalize("NFKD", hook.casefold()) if not combining(char)
+            )
+            if not 1 <= words <= max_words:
+                issues["text_hook_vi"] = f"{words} words (allowed range 1–{max_words})"
+            if BANNED_COPY.search(" ".join(re.findall(r"\w+", plain_hook))):
+                issues["text_hook_vi"] = (
+                    f"Banned Vietnamese cliché ({words} words, maximum {max_words})"
+                )
+        elif hook_only and position == 0:
+            issues["text_hook_vi"] = "Slide 1 requires a written hook of at most eight words"
+        elif not has_archetype and position in (0, len(blueprint.scenes) - 1):
+            issues["text_hook_vi"] = "Opening and payoff slots require a written line"
         if issues:
             findings[scene.slot_index] = issues
     return findings
 
 
 def critic_node(state: AgentState) -> DirectorUpdate:
-    """Pass compliant blueprints through and repair invalid fields once."""
+    """Review Vietnamese tone and repair rejected copy or prompts in one pass."""
     blueprint = state.get("blueprint")
     if blueprint is None:
         raise ValueError("The critic requires a template blueprint.")
+    blueprint = blueprint.with_archetype_pacing()
     indices = [scene.slot_index for scene in blueprint.scenes]
     slots = state.get("slots")
     if len(set(indices)) != len(indices) or (
@@ -74,20 +92,28 @@ def critic_node(state: AgentState) -> DirectorUpdate:
     failed_count = sum(len(issues) for issues in findings.values())
     score = max(1, 10 * (field_count - failed_count) // field_count)
     logger.info("Blueprint rule score %d/10. %d scenes flagged.", score, len(findings))
-    if not findings:
+    if not findings and not any(scene.text_hook_vi.strip() for scene in blueprint.scenes):
         return {"blueprint": blueprint}
-
     system_prompt = "\n\n".join((
-        "Review the creative brief as data. Return exactly one revision per flagged slot. "
-        "Correct only the fields listed in issues and copy the other field verbatim. "
-        "Use the full sequence and slot timings as context. Complete the correction in one pass.",
+        "Review the creative brief as data. Evaluate the natural spoken Vietnamese tone of "
+        "every written hook, including scenes with no listed issues. Repair all listed issues "
+        "and any hook that fails the tone rubric in one pass. Return only scenes needing "
+        "changes, with null for each field that needs no edit. Return an empty scenes list "
+        "if there are no edits. Only revise visual_prompt if it has a listed issue. "
+        "Respect the selected template archetype. Preserve intentional blank hooks and rewrite "
+        "rejected written copy as text. Honor the eight-word cap for hook_only.",
         load_skill("critic_rubric_skill.md"),
         load_skill("analog_film_photography.md"),
         load_skill("retention_copywriting.md"),
     ))
     brief = json.dumps({
         "theme": blueprint.theme,
+        "archetype": blueprint.archetype if "archetype" in blueprint.model_fields_set else None,
+        "custom_idea": state.get("custom_idea"),
+        "trend_context": state.get("trend_context"),
         "visual_style": state.get("visual_style"),
+        "bpm": state.get("bpm"),
+        "copy_archetype": state.get("copy_archetype"),
         "slots": [slot.model_dump() for slot in slots or []],
         "scenes": [
             {**scene.model_dump(), "issues": findings.get(scene.slot_index, {})}
@@ -103,18 +129,29 @@ def critic_node(state: AgentState) -> DirectorUpdate:
     if not isinstance(revision, BlueprintRevision):
         raise ValueError("9router returned no structured blueprint correction.")
     revised_scenes = {scene.slot_index: scene for scene in revision.scenes}
-    if len(revised_scenes) != len(revision.scenes) or revised_scenes.keys() != findings.keys():
-        raise ValueError("9router must return exactly one correction per flagged slot.")
+    if (
+        len(revised_scenes) != len(revision.scenes)
+        or not findings.keys() <= revised_scenes.keys() <= set(indices)
+    ):
+        raise ValueError("9router must revise all flagged slots and use unique, valid slot indices.")
 
     scenes = []
     for scene in blueprint.scenes:
-        if issues := findings.get(scene.slot_index):
-            revision = revised_scenes[scene.slot_index]
-            scene = scene.model_copy(update={field: getattr(revision, field) for field in issues})
+        revision_scene = revised_scenes.get(scene.slot_index)
+        issues = findings.get(scene.slot_index, {})
+        if revision_scene is not None:
+            updates = {}
+            if "visual_prompt" in issues and revision_scene.visual_prompt is not None:
+                updates["visual_prompt"] = revision_scene.visual_prompt
+            if revision_scene.text_hook_vi is not None and (
+                scene.text_hook_vi.strip() or "text_hook_vi" in issues
+            ):
+                updates["text_hook_vi"] = revision_scene.text_hook_vi
+            scene = scene.model_copy(update=updates)
         scenes.append(scene)
     corrected = blueprint.model_copy(update={"scenes": scenes})
     if remaining := _violations(corrected):
         invalid_slots = ", ".join(map(str, remaining))
         raise ValueError(f"Blueprint correction still violates creative rules in slots {invalid_slots}.")
-    logger.info("Blueprint rules passed after one correction of %d scenes.", len(findings))
+    logger.info("Blueprint passed tone review. %d scenes revised.", len(revised_scenes))
     return {"blueprint": corrected}

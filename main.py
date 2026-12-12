@@ -1,4 +1,4 @@
-"""Generate a CapCut template bundle from an MP3 and send it via Telegram."""
+"""Generate a CapCut template bundle from a trend, video link, or MP3."""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ import requests
 from dotenv import load_dotenv
 from filelock import FileLock, Timeout
 
-from src.schemas.state import AgentState
+from src.schemas.state import TEMPLATE_ARCHETYPES, AgentState
 
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent
@@ -25,7 +25,7 @@ DAILY_SKIP_MESSAGE = "Already generated today's CapCut template bundle. Skipping
 def _check_9router() -> bool:
     base_url = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
     if not base_url:
-        logger.error("Set OPENAI_BASE_URL in .env and start 9router before running auto mode.")
+        logger.error("Set OPENAI_BASE_URL in .env and start 9router before running trend mode.")
         return False
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -63,30 +63,37 @@ def _run_once(state: AgentState) -> int:
     return 0
 
 
-def _last_success_date() -> date | None:
+def _last_run_dates() -> tuple[date | None, date | None]:
     try:
         contents = LAST_RUN_PATH.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return None
+        return None, None
     try:
-        return date.fromisoformat(json.loads(contents)["last_success_date"])
-    except (ValueError, KeyError, TypeError) as exc:
-        raise ValueError(f"Invalid last_success_date in {LAST_RUN_PATH}.") from exc
+        record = json.loads(contents)
+        success_value = record.get("last_success_date")
+        attempt_value = record.get("last_attempt_date", success_value)
+        last_attempt = date.fromisoformat(attempt_value) if attempt_value is not None else None
+        last_success = date.fromisoformat(success_value) if success_value is not None else None
+        return last_attempt, last_success
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError(f"Invalid daily run dates in {LAST_RUN_PATH}.") from exc
 
 
-def _save_success_date(day: date) -> None:
+def _save_run_dates(attempt: date, success: date | None) -> None:
     with TemporaryDirectory(dir=LAST_RUN_PATH.parent, prefix=".daily-") as temp:
         staged = Path(temp) / LAST_RUN_PATH.name
-        value = {"last_success_date": day.isoformat()}
+        value = {"last_attempt_date": attempt.isoformat()}
+        if success is not None:
+            value["last_success_date"] = success.isoformat()
         staged.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
         staged.replace(LAST_RUN_PATH)
 
 
-def _run_auto() -> int:
-    return _run_once({}) if _check_9router() else 1
+def _run_auto(state: AgentState) -> int:
+    return _run_once(state) if _check_9router() else 1
 
 
-def _run_daily() -> int:
+def _run_daily(state: AgentState | None = None) -> int:
     tz_name = os.getenv("CAPCUT_TIMEZONE", "Asia/Bangkok").strip() or "Asia/Bangkok"
     try:
         timezone = ZoneInfo(tz_name)
@@ -96,21 +103,26 @@ def _run_daily() -> int:
     try:
         LAST_RUN_PATH.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(LAST_RUN_PATH.with_suffix(".json.lock"), timeout=0):
-            last_success = _last_success_date()
-            if last_success == datetime.now(timezone).date():
-                logger.info(DAILY_SKIP_MESSAGE)
+            last_attempt, last_success = _last_run_dates()
+            today = datetime.now(timezone).date()
+            if today in (last_attempt, last_success):
+                logger.info(DAILY_SKIP_MESSAGE if today == last_success else
+                            "Already attempted today's CapCut daily run. Skipping.")
                 return 0
 
             logger.info("Waiting 15 seconds for Wi-Fi and 9router to initialize.")
             time.sleep(15)
             if not _check_9router():
                 return 1
-            if last_success == datetime.now(timezone).date():
-                logger.info(DAILY_SKIP_MESSAGE)
+            today = datetime.now(timezone).date()
+            if today in (last_attempt, last_success):
+                logger.info(DAILY_SKIP_MESSAGE if today == last_success else
+                            "Already attempted today's CapCut daily run. Skipping.")
                 return 0
-            result = _run_once({})
+            _save_run_dates(today, last_success)
+            result = _run_once(state or {})
             if result == 0:
-                _save_success_date(datetime.now(timezone).date())
+                _save_run_dates(today, datetime.now(timezone).date())
             return result
     except Timeout:
         logger.info("A daily startup run is already in progress. Skipping.")
@@ -125,26 +137,47 @@ def main() -> int:
     parser.add_argument("audio_path", type=Path, nargs="?", help="Path to the input MP3")
     parser.add_argument("--audio", type=Path, help="Path to the input MP3 in manual mode")
     parser.add_argument("--theme", help="Trend theme or topic in manual mode")
+    parser.add_argument("--url", help="YouTube or TikTok video link to use instead of searching")
+    parser.add_argument("--idea", help="Concept or style to prioritize for a linked or discovered trend")
+    parser.add_argument(
+        "--archetype",
+        choices=("", *TEMPLATE_ARCHETYPES),
+        default="",
+        metavar="STYLE",
+        help=f"Template style ({', '.join(TEMPLATE_ARCHETYPES)}). Leave empty for automatic selection.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--auto", action="store_true", help="Find a trend and run once immediately")
-    mode.add_argument("--daily", action="store_true", help="Run once if today's bundle has not been delivered")
+    mode.add_argument("--daily", action="store_true", help="Attempt the autonomous pipeline once per calendar day")
     args = parser.parse_args()
 
     if args.audio_path is not None and args.audio is not None:
         parser.error("Specify the MP3 either positionally or with --audio.")
     audio_path = args.audio or args.audio_path
     has_manual_args = audio_path is not None or args.theme is not None
+    custom_url = (args.url or "").strip()
+    custom_idea = (args.idea or "").strip()
+    if (custom_url or custom_idea) and (has_manual_args or args.daily):
+        parser.error("Use --url and --idea for on-demand trend runs only.")
     if has_manual_args and (args.auto or args.daily):
         parser.error("Use manual inputs, --auto, or --daily separately.")
     theme = (args.theme or "").strip()
     if has_manual_args and (audio_path is None or not theme):
         parser.error("Manual mode requires both an MP3 path and a non-empty --theme.")
 
+    state: AgentState = {}
+    if args.archetype:
+        state["forced_archetype"] = args.archetype
+
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     if audio_path is not None:
-        return _run_once({"audio_path": audio_path, "theme": theme})
+        state.update(audio_path=audio_path, theme=theme)
+        return _run_once(state)
     load_dotenv(ROOT / ".env")
-    return _run_daily() if args.daily else _run_auto()
+    if args.daily:
+        return _run_daily(state)
+    state.update(custom_url=custom_url, custom_idea=custom_idea)
+    return _run_auto(state)
 
 
 if __name__ == "__main__":

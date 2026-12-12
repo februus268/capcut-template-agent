@@ -2,7 +2,7 @@
 
 Write every visual prompt as four concrete layers in this order.
 
-1. **Candid subject.** Show a person mid-action or an object with evidence of recent use. Name the place, gesture, and framing. Leave subdued negative space in the central-left portion of the frame for the overlay.
+1. **Candid subject.** Show a person mid-action or an object with evidence of recent use. Name the place, gesture, and framing. Leave subdued space in the lower center of the frame when the scene needs an overlay.
 2. **Natural lighting.** Name a plausible source and its effect, such as overcast window light, late-afternoon sunlight through a curtain, or the last blue light after rain.
 3. **Real film and lens.** Choose a film stock and focal length that suit the scene. Use Kodak Portra 400 for soft skin tones or Fujifilm Superia for everyday street color. A 35mm lens works for environmental shots. Keep film stock and color treatment consistent across related shots.
 4. **Natural imperfections.** Add one or two plausible flaws, such as subtle grain, off-center framing, or slight motion blur on a moving hand. Keep the subject and story detail readable.

@@ -2,7 +2,7 @@
 
 from math import isclose
 from pathlib import Path
-from typing import Annotated, NotRequired, Self
+from typing import Annotated, Literal, NotRequired, Self, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from typing_extensions import TypedDict
@@ -34,10 +34,18 @@ class SceneBlueprint(BaseModel):
 
     slot_index: Annotated[int, Field(ge=1)]
     description: Annotated[str, Field(min_length=1)]
-    text_hook_vi: Annotated[str, Field(min_length=1)]
+    text_hook_vi: str = Field(description="Vietnamese overlay, or an empty string for an intentional pause.")
     capcut_transition: Annotated[str, Field(min_length=1)]
     capcut_effect: Annotated[str, Field(min_length=1)]
     visual_prompt: Annotated[str, Field(min_length=1)]
+
+
+TemplateArchetype = Literal[
+    "ai_transformation", "ai_video_motion", "pure_beat_sync", "hook_only", "lyric_vibe"
+]
+TEMPLATE_ARCHETYPES = get_args(TemplateArchetype)
+TEXT_FREE_ARCHETYPES = frozenset({"ai_transformation", "ai_video_motion", "pure_beat_sync"})
+MOTION_ARCHETYPES = frozenset({"ai_transformation", "ai_video_motion"})
 
 
 class TemplateBlueprint(BaseModel):
@@ -47,17 +55,46 @@ class TemplateBlueprint(BaseModel):
 
     theme: Annotated[str, Field(min_length=1)]
     scenes: Annotated[list[SceneBlueprint], Field(min_length=1)]
+    archetype: TemplateArchetype = "hook_only"
+    capcut_ai_effect_tip: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = (
+        "Đặt từng ảnh đúng mốc nhạc rồi xem lại nhịp cắt trong CapCut."
+    )
+
+    def with_archetype_pacing(self) -> Self:
+        """Apply the caption layout before any copy review or rendering."""
+        if "archetype" not in self.model_fields_set:
+            return self
+
+        if self.archetype in TEXT_FREE_ARCHETYPES:
+            keep: set[int] = set()
+        elif self.archetype == "hook_only":
+            keep = {0}
+        else:
+            written = [i for i, scene in enumerate(self.scenes) if scene.text_hook_vi.strip()]
+            max_written = len(self.scenes) * 3 // 5
+            if len(written) <= max_written:
+                return self
+            keep = {
+                written[i * (len(written) - 1) // max(1, max_written - 1)]
+                for i in range(max_written)
+            }
+
+        scenes = [
+            scene if i in keep else scene.model_copy(update={"text_hook_vi": ""})
+            for i, scene in enumerate(self.scenes)
+        ]
+        return self.model_copy(update={"scenes": scenes})
 
 
 class TrendTrack(BaseModel):
-    """Metadata for a short YouTube result."""
+    """Metadata for a selected YouTube or TikTok video."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
-    video_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{11}$")]
+    video_id: Annotated[str, Field(pattern=r"^(?:[A-Za-z0-9_-]{11}|[0-9]{12,30})$")]
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     view_count: Annotated[int, Field(ge=0)]
-    duration: Annotated[float, Field(ge=15, le=45)]
+    duration: Annotated[float, Field(gt=0)] | None
 
 
 class TrendCreative(BaseModel):
@@ -67,6 +104,7 @@ class TrendCreative(BaseModel):
 
     theme: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     visual_style: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    trend_context: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class TrendHunterUpdate(TypedDict):
@@ -74,6 +112,7 @@ class TrendHunterUpdate(TypedDict):
     theme: str
     visual_style: str
     trend_track: TrendTrack
+    trend_context: str
 
 
 class BeatAnalysisUpdate(TypedDict):
@@ -83,8 +122,12 @@ class BeatAnalysisUpdate(TypedDict):
     slots: list[BeatSlot]
 
 
+CopyArchetype = Literal["upbeat", "chill", "slow"]
+
+
 class DirectorUpdate(TypedDict):
     blueprint: TemplateBlueprint
+    copy_archetype: NotRequired[CopyArchetype]
 
 
 class AssetBuildUpdate(TypedDict):
@@ -102,11 +145,16 @@ class DeliveryUpdate(TypedDict):
 
 
 class AgentState(TypedDict):
+    custom_url: NotRequired[str]
+    custom_idea: NotRequired[str]
+    forced_archetype: NotRequired[str]
     audio_path: NotRequired[str | Path]
     theme: NotRequired[str]
     visual_style: NotRequired[str]
     trend_track: NotRequired[TrendTrack]
+    trend_context: NotRequired[str]
     bpm: NotRequired[float | None]
+    copy_archetype: NotRequired[CopyArchetype]
     audio_duration: NotRequired[float]
     beat_drop_timestamps: NotRequired[list[float]]
     slots: NotRequired[list[BeatSlot]]

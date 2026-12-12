@@ -3,6 +3,7 @@
 import logging
 import os
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, LargeZipFile, ZipFile
@@ -15,6 +16,7 @@ from src.schemas.state import AgentState, DeliveryUpdate
 logger = logging.getLogger(__name__)
 
 TELEGRAM_DOCUMENT_LIMIT = 50 * 1024**2
+DEFAULT_TELEGRAM_UPLOAD_TIMEOUT = 300.0
 
 
 def _create_archive(output_dir: Path, asset_dir: Path, files: list[Path]) -> Path:
@@ -40,6 +42,10 @@ def _summary(state: AgentState, slot_count: int) -> str:
     lines = ["CapCut template ready"]
     if theme.strip():
         lines.append(" ".join(theme.split())[:200])
+    if blueprint is not None:
+        lines.append(f"Archetype · {blueprint.archetype}")
+        tip = " ".join(blueprint.capcut_ai_effect_tip.split())[:500]
+        lines.append(f"CapCut AI effect tip · {tip}")
 
     details = [f"{slot_count} {'slot' if slot_count == 1 else 'slots'}"]
     if slots := state.get("slots"):
@@ -78,6 +84,13 @@ def _send_document(archive_path: Path, caption: str) -> int:
         raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.")
     if archive_path.stat().st_size > TELEGRAM_DOCUMENT_LIMIT:
         raise ValueError("The ZIP exceeds Telegram's 50 MB document upload limit.")
+    timeout_setting = os.getenv("TELEGRAM_UPLOAD_TIMEOUT", "").strip()
+    try:
+        timeout = float(timeout_setting) if timeout_setting else DEFAULT_TELEGRAM_UPLOAD_TIMEOUT
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError("Set TELEGRAM_UPLOAD_TIMEOUT to a positive number of seconds.") from None
 
     try:
         with archive_path.open("rb") as document:
@@ -85,7 +98,7 @@ def _send_document(archive_path: Path, caption: str) -> int:
                 f"https://api.telegram.org/bot{token}/sendDocument",
                 data={"chat_id": chat_id, "caption": caption},
                 files={"document": (archive_path.name, document, "application/zip")},
-                timeout=60,
+                timeout=timeout,
                 proxies={"https": proxy_url} if proxy_url else None,
                 allow_redirects=False,
             )

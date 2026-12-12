@@ -4,7 +4,9 @@ import logging
 import os
 import time
 from base64 import b64decode
+from collections.abc import Callable
 from contextlib import nullcontext
+from functools import partial
 from html import escape
 from io import BytesIO
 from math import isclose
@@ -28,33 +30,30 @@ logger = logging.getLogger(__name__)
 
 SLOT_SIZE = (1080, 1920)
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
+OVERLAY_FONT_PATH = DEFAULT_OUTPUT_DIR.parent / "assets" / "fonts" / "BeVietnamPro-Bold.ttf"
 # Project safe area defined in src/skills/tiktok_safe_zone_typography.md.
-TEXT_SAFE_ZONE = (96, 560, 816, 1280)
-TEXT_SAFE_PADDING = 40
+TEXT_SAFE_ZONE = (120, 1200, 900, 1500)
+TEXT_SAFE_PADDING = 36
 TEXT_WIDTH = TEXT_SAFE_ZONE[2] - TEXT_SAFE_ZONE[0] - 2 * TEXT_SAFE_PADDING
-TEXT_HEIGHT = 284
-TEXT_MAX_SIZE = 80
-TEXT_MIN_SIZE = 36
-IMAGE_URL = "https://image.pollinations.ai/prompt/"
+TEXT_HEIGHT = TEXT_SAFE_ZONE[3] - TEXT_SAFE_ZONE[1] - 2 * TEXT_SAFE_PADDING
+TEXT_MAX_SIZE = 56
+TEXT_MIN_SIZE = 48
+IMAGE_URL = "https://gen.pollinations.ai/image/"
 IMAGE_MODEL = "flux"
-IMAGE_TIMEOUT = (3.05, 20)
+IMAGE_TIMEOUT = 90
+IMAGE_PAUSE_SECONDS = 4.0
+IMAGE_RETRY_DELAYS = (5, 10, 15)
 DEFAULT_9ROUTER_IMAGE_MODEL = "cx/gpt-image-2.5"
 MAX_IMAGE_BYTES = 12 * 1024**2
-PALETTES = (
-    ("#466783", "#111924"),
-    ("#615374", "#1B1425"),
-    ("#3F6D64", "#0F201C"),
-    ("#805E51", "#211712"),
-)
 
 
 def _load_overlay_font() -> ImageFont.FreeTypeFont:
-    for name in ("seguisb.ttf", "segoeuib.ttf", "DejaVuSans-Bold.ttf", "Arial Bold.ttf", "arialbd.ttf"):
+    for name in (str(OVERLAY_FONT_PATH), "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf", "Arial Bold.ttf"):
         try:
             return ImageFont.truetype(name, size=TEXT_MAX_SIZE)
         except OSError:
             continue
-    raise RuntimeError("Install a Vietnamese-capable font such as Segoe UI or DejaVu Sans.")
+    raise RuntimeError("Restore assets/fonts/BeVietnamPro-Bold.ttf or install Segoe UI Bold.")
 
 
 def _wrap_hook(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> str:
@@ -77,7 +76,7 @@ def _create_image_client() -> OpenAI | None:
         logger.warning("9router image credentials are missing. Using Pollinations.")
         return None
     try:
-        return OpenAI(api_key=api_key, base_url=base_url, timeout=120, max_retries=0)
+        return OpenAI(api_key=api_key, base_url=base_url, timeout=IMAGE_TIMEOUT, max_retries=0)
     except (OpenAIError, ValueError) as exc:
         logger.warning("Could not configure the 9router image client (%s).", type(exc).__name__)
         return None
@@ -91,9 +90,14 @@ def _fit_background(payload: BytesIO) -> Image.Image:
             return ImageOps.fit(rgb, SLOT_SIZE, method=Image.Resampling.LANCZOS)
 
 
-def _download_background(url: str, params: dict[str, str | int] | None = None) -> Image.Image:
+def _download_background(
+    url: str, params: dict[str, str | int] | None = None, *, api_key: str = "",
+) -> Image.Image:
+    headers = {"Accept": "image/*"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     with requests.get(
-        url, params=params, headers={"Accept": "image/*"}, timeout=IMAGE_TIMEOUT, stream=True
+        url, params=params, headers=headers, timeout=IMAGE_TIMEOUT, stream=True
     ) as response, BytesIO() as payload:
         response.raise_for_status()
         for chunk in response.iter_content(chunk_size=64 * 1024):
@@ -110,6 +114,7 @@ def _generate_background(client: OpenAI, model: str, prompt: str) -> Image.Image
         detail = f"{exc.param} {exc.message}".lower()
         if exc.status_code not in (400, 422) or not ("size" in detail or "1024x1792" in detail):
             raise
+        time.sleep(IMAGE_PAUSE_SECONDS)
         response = client.images.generate(model=model, prompt=prompt, size="1024x1024")
     if not response.data:
         raise ValueError("The image response is empty.")
@@ -127,90 +132,116 @@ def _generate_background(client: OpenAI, model: str, prompt: str) -> Image.Image
     raise ValueError("The image response contains neither base64 data nor a URL.")
 
 
-def _fetch_background(scene: SceneBlueprint, client: OpenAI | None, model: str) -> Image.Image | None:
-    if client is not None:
-        try:
-            return _generate_background(client, model, scene.visual_prompt)
-        except (OpenAIError, OSError, ValueError, Image.DecompressionBombError) as exc:
-            logger.warning(
-                "9router failed for slot %d (%s). Trying Pollinations.",
-                scene.slot_index, type(exc).__name__,
-            )
-
-    prompt = f"{scene.visual_prompt.strip()}\nCinematic vertical 9:16 background, without text or logos."
+def _generate_pollinations_background(visual_prompt: str, api_key: str) -> Image.Image:
+    prompt = f"{visual_prompt.strip()}\nVertical 9:16 photograph without text or logos."
     url = IMAGE_URL + quote(prompt, safe="")
-    for attempt in range(2):
-        if attempt:
-            time.sleep(1.0)
-        params = {
-            "width": SLOT_SIZE[0], "height": SLOT_SIZE[1], "nologo": "true",
-            "model": IMAGE_MODEL, "seed": randrange(2**31),
-        }
-        try:
-            return _download_background(url, params)
-        except requests.RequestException as exc:
-            status = exc.response.status_code if exc.response is not None else None
-            reason = f"HTTP {status}" if status is not None else type(exc).__name__
-        except (OSError, ValueError, Image.DecompressionBombError):
-            reason = "unusable image response"
-    logger.warning("Slot %d uses a gradient background (%s)", scene.slot_index, reason)
-    return None
+    params = {
+        "width": SLOT_SIZE[0], "height": SLOT_SIZE[1],
+        "model": IMAGE_MODEL, "seed": randrange(2**31),
+    }
+    return _download_background(url, params, api_key=api_key)
+
+
+def _fetch_background(
+    scene: SceneBlueprint, client: OpenAI | None, model: str, pollinations_key: str,
+) -> Image.Image:
+    providers: dict[str, Callable[[], Image.Image]] = {}
+    if client is not None:
+        providers["9router"] = partial(_generate_background, client, model, scene.visual_prompt)
+    if pollinations_key:
+        providers["Pollinations Flux"] = partial(_generate_pollinations_background, scene.visual_prompt, pollinations_key)
+
+    failures: dict[str, str] = {}
+    if client is None:
+        failures["9router"] = "credentials unavailable"
+    if not pollinations_key:
+        failures["Pollinations Flux"] = "POLLINATIONS_API_KEY is unset"
+
+    delays = (0, *IMAGE_RETRY_DELAYS)
+    for attempt, delay in enumerate(delays, start=1):
+        if not providers:
+            break
+        if delay:
+            time.sleep(delay)
+        for index, (name, generate) in enumerate(tuple(providers.items())):
+            if index:
+                time.sleep(IMAGE_PAUSE_SECONDS)
+            try:
+                background = generate()
+            except (OpenAIError, OSError, ValueError, Image.DecompressionBombError) as exc:
+                status = None
+                if isinstance(exc, APIStatusError):
+                    status = exc.status_code
+                elif isinstance(exc, requests.HTTPError) and exc.response is not None:
+                    status = exc.response.status_code
+                reason = f"HTTP {status}" if status is not None else type(exc).__name__
+                failures[name] = reason
+                logger.warning(
+                    "%s failed for slot %d on attempt %d/%d (%s).",
+                    name, scene.slot_index, attempt, len(delays), reason,
+                )
+                if status is not None and 400 <= status < 500 and status not in (408, 409, 425, 429):
+                    del providers[name]
+            else:
+                logger.info("Generated slot %d background via %s.", scene.slot_index, name)
+                return background
+
+    details = ", ".join(f"{name}: {reason}" for name, reason in failures.items())
+    raise RuntimeError(f"Could not generate an AI background for slot {scene.slot_index} ({details}).")
 
 
 def _draw_hook(
     image: Image.Image, scene: SceneBlueprint, base_font: ImageFont.FreeTypeFont
 ) -> None:
+    hook = normalize("NFC", scene.text_hook_vi).strip()
+    if not hook:
+        return
     draw = ImageDraw.Draw(image)
-    hook = normalize("NFC", scene.text_hook_vi)
+    layouts = []
     for size in range(TEXT_MAX_SIZE, TEXT_MIN_SIZE - 1, -4):
         font = base_font.font_variant(size=size)
         text = _wrap_hook(draw, hook, font)
         spacing = size // 5
         left, top, right, bottom = draw.multiline_textbbox(
-            (0, 0), text, font=font, align="center", spacing=spacing, stroke_width=1
+            (0, 0), text, font=font, align="center", spacing=spacing
         )
-        if right - left <= TEXT_WIDTH and bottom - top <= TEXT_HEIGHT and text.count("\n") < 3:
-            break
-    else:
+        line_count = text.count("\n") + 1
+        if right - left <= TEXT_WIDTH and bottom - top <= TEXT_HEIGHT and line_count <= 3:
+            layouts.append((line_count, font, text, spacing, (left, top, right, bottom)))
+            if line_count == 1:
+                break
+    if not layouts:
         raise ValueError(f"The text hook for slot {scene.slot_index} is too long for the overlay.")
 
+    _, font, text, spacing, (left, top, right, bottom) = min(layouts, key=lambda layout: layout[0])
     safe_left, safe_top, safe_right, safe_bottom = TEXT_SAFE_ZONE
     x = (safe_left + safe_right - left - right) / 2
     y = (safe_top + safe_bottom - top - bottom) / 2
     with Image.new("L", image.size) as shadow:
         ImageDraw.Draw(shadow).multiline_text(
-            (x, y + 5), text, font=font, fill=230, align="center", spacing=spacing, stroke_width=3
+            (x, y + 4), text, font=font, fill=200, align="center", spacing=spacing
         )
         with shadow.filter(ImageFilter.GaussianBlur(radius=5)) as blurred:
             image.paste((0, 0, 0), (0, 0, *image.size), blurred)
-    draw.multiline_text(
-        (x, y), text, font=font, fill="#FAF8F2", align="center", spacing=spacing,
-        stroke_width=1, stroke_fill="#202025",
-    )
+    draw.multiline_text((x, y), text, font=font, fill="white", align="center", spacing=spacing)
 
 
 def _render_slot(
     path: Path,
     clean_path: Path,
     scene: SceneBlueprint,
-    gradient: Image.Image,
     vignette: Image.Image,
-    base_font: ImageFont.FreeTypeFont,
+    base_font: ImageFont.FreeTypeFont | None,
     client: OpenAI | None,
     image_model: str,
-) -> bool:
-    image = _fetch_background(scene, client, image_model)
-    generated = image is not None
-    if image is None:
-        top_color, bottom_color = PALETTES[(scene.slot_index - 1) % len(PALETTES)]
-        image = ImageOps.colorize(gradient, black=top_color, white=bottom_color)
-    with image:
-        if generated:
-            image.paste((0, 0, 0), (0, 0, *image.size), vignette)
+    pollinations_key: str,
+) -> None:
+    with _fetch_background(scene, client, image_model, pollinations_key) as image:
+        image.paste((0, 0, 0), (0, 0, *image.size), vignette)
         image.save(clean_path, quality=92, optimize=True)
-        _draw_hook(image, scene, base_font)
+        if base_font is not None:
+            _draw_hook(image, scene, base_font)
         image.save(path, optimize=True)
-    return generated
 
 
 def _prepare_audio(source: Path, asset_dir: Path, start: float, end: float) -> Path:
@@ -253,6 +284,8 @@ def _write_guide(
         "# CapCut timeline guide",
         "",
         f"**Theme** — {_markdown_text(blueprint.theme)}",
+        f"**Archetype** — `{blueprint.archetype}`",
+        f"**CapCut AI effect tip** — {_markdown_text(blueprint.capcut_ai_effect_tip)}",
         "",
         "1. Create a 9:16 project at 1080 × 1920.",
         f"2. Import `{audio_path.name}` and place it at 0.000000 s on the timeline.",
@@ -293,6 +326,7 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
     blueprint = state.get("blueprint")
     if not slots or blueprint is None:
         raise ValueError("The asset builder requires beat slots and a template blueprint.")
+    blueprint = blueprint.with_archetype_pacing()
     if [scene.slot_index for scene in blueprint.scenes] != [slot.index for slot in slots]:
         raise ValueError("Each beat slot must have a corresponding scene in input order.")
     if any(
@@ -301,8 +335,6 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         for left, right in zip(slots, slots[1:])
     ):
         raise ValueError("Beat slots must be consecutive and contiguous.")
-    if any(not scene.text_hook_vi.strip() for scene in blueprint.scenes):
-        raise ValueError("Each scene needs a Vietnamese text hook.")
 
     audio_source = Path(state["audio_path"])
     if audio_source.suffix.lower() != ".mp3":
@@ -323,13 +355,12 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         clean_dir = asset_dir / "clean_bg"
         clean_dir.mkdir()
         clean_paths = [clean_dir / path.with_suffix(".jpg").name for path in image_paths]
-        font = _load_overlay_font()
+        font = _load_overlay_font() if any(scene.text_hook_vi.strip() for scene in blueprint.scenes) else None
         load_dotenv(DEFAULT_OUTPUT_DIR.parent / ".env")
         image_model = os.getenv("OPENAI_IMAGE_MODEL", "").strip() or DEFAULT_9ROUTER_IMAGE_MODEL
-        generated_count = 0
+        pollinations_key = os.getenv("POLLINATIONS_API_KEY", "").strip()
         with (
             (_create_image_client() or nullcontext()) as image_client,
-            Image.linear_gradient("L").resize(SLOT_SIZE) as gradient,
             Image.radial_gradient("L").resize(SLOT_SIZE).point(
                 lambda tone: 36 + 73 * tone // 255
             ) as vignette,
@@ -338,19 +369,16 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
                 zip(image_paths, clean_paths, blueprint.scenes, strict=True)
             ):
                 if index:
-                    time.sleep(1.0)
-                generated_count += _render_slot(
-                    path, clean_path, scene, gradient, vignette, font, image_client, image_model
+                    time.sleep(IMAGE_PAUSE_SECONDS)
+                _render_slot(
+                    path, clean_path, scene, vignette, font, image_client, image_model, pollinations_key
                 )
-        logger.info(
-            "Rendered %d AI backgrounds and %d gradient fallbacks",
-            generated_count, len(slots) - generated_count,
-        )
+        logger.info("Rendered %d AI backgrounds.", len(slots))
         guide_path = asset_dir / "timeline_guide.md"
         _write_guide(guide_path, audio_path, slots, image_paths, blueprint)
         preview_path = asset_dir / "preview_video.mp4"
         logger.info("Rendering %s", preview_path.name)
-        render_preview(preview_path, image_paths, slots, audio_path)
+        render_preview(preview_path, image_paths, slots, audio_path, archetype=blueprint.archetype)
     except Exception as exc:
         rmtree(asset_dir, ignore_errors=True)
         raise RuntimeError(f"Could not build assets in '{asset_dir}': {exc}") from exc
