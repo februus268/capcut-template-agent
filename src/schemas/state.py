@@ -67,6 +67,11 @@ class AssetBuildUpdate(TypedDict):
     timeline_guide_path: Path
 
 
+class DeliveryUpdate(TypedDict):
+    archive_path: Path
+    telegram_message_id: int
+
+
 class AgentState(TypedDict):
     audio_path: str | Path
     theme: NotRequired[str]
@@ -80,3 +85,5 @@ class AgentState(TypedDict):
     slot_image_paths: NotRequired[list[Path]]
     rendered_audio_path: NotRequired[Path]
     timeline_guide_path: NotRequired[Path]
+    archive_path: NotRequired[Path]
+    telegram_message_id: NotRequired[int]
