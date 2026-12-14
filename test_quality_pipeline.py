@@ -45,8 +45,8 @@ class PublishingTests(unittest.TestCase):
         manual_url = "https://www.youtube.com/api/timedtext?lang=vi"
         translated_url = "https://www.youtube.com/api/timedtext?lang=en&tlang=vi"
         file = {"events": [
-            {"tStartMs": 21039, "dDurationMs": 1900, "segs": [{"utf8": "Câu thử"}]},
-            {"tStartMs": 23500, "dDurationMs": 1000, "segs": [{"utf8": "[Music]"}]},
+            {"tStartMs": 21039, "dDurationMs": 1900, "segs": [{"utf8": "&gt;&gt; Câu thử [âm nhạc]"}]},
+            {"tStartMs": 23500, "dDurationMs": 1000, "segs": [{"utf8": ">> [âm nhạc]"}]},
         ]}
         response = Mock(status_code=200)
         response.iter_content.return_value = [json.dumps(file).encode()]
@@ -57,6 +57,7 @@ class PublishingTests(unittest.TestCase):
                 "automatic_captions": {"vi": [{"ext": "json3", "url": translated_url}]},
             })
             self.assertEqual(len(cues), 1)
+            self.assertEqual(cues[0].text, "Câu thử")
             self.assertEqual(cues[0].start_ms, 21039)
             self.assertEqual(align_lyrics(cues, 20.0, 44.0, 30, 720)[0].start_frame, 31)
             self.assertEqual(get.call_args.args, (manual_url,))
@@ -356,7 +357,11 @@ class QualityPipelineTests(unittest.TestCase):
         cues = parse_lyrics("song.lrc", lrc)
         aligned = align_lyrics(cues, 10.0, 12.0, 30, 60)
         self.assertEqual([(c.start_frame, c.end_frame) for c in aligned], [(0, 15), (15, 60)])
-        original = parse_lyrics("song.srt", b"1\n00:00:09,500 --> 00:00:10,500\nFirst line\n")
+        original = parse_lyrics("song.srt", (
+            "1\n00:00:09,500 --> 00:00:10,500\n>> <i>First line</i> [âm nhạc]\n\n"
+            "2\n00:00:10,500 --> 00:00:11,000\n&gt;&gt; [âm nhạc]\n"
+        ).encode())
+        self.assertEqual([cue.text for cue in original], ["First line"])
         self.assertEqual((original[0].start_ms, original[0].end_ms), (9500, 10500))
         slots = [
             BeatSlot(index=1, start_time=10.0, end_time=11.0, duration=1.0),
@@ -368,6 +373,9 @@ class QualityPipelineTests(unittest.TestCase):
         ])
         timeline = build_timeline(slots, blueprint, "audio.wav", {"lyric_cues": cues})
         self.assertEqual(timeline.lyrics, aligned)
+        old_bundle = timeline.model_dump()
+        old_bundle["lyrics"][0]["text"] = ">> [âm nhạc]"
+        self.assertEqual(type(timeline).model_validate(old_bundle).lyrics, aligned[1:])
         with TemporaryDirectory() as scratch:
             folder = Path(scratch)
             srt = folder / "lyrics.srt"
@@ -394,6 +402,10 @@ class QualityPipelineTests(unittest.TestCase):
                     [(c["target_timerange"]["start"], c["target_timerange"]["duration"]) for c in track["segments"]],
                     [(0, 500_000), (500_000, 1_500_000)],
                 )
+                self.assertTrue(track["segments"][0]["common_keyframes"])
+                text_material = project["materials"]["texts"][0]
+                self.assertEqual(text_material["font_name"], "Lora")
+                self.assertFalse(json.loads(text_material["content"])["styles"][0]["strokes"])
 
     def test_music_excerpts_avoid_repeated_gaps_and_keep_trim_timing(self):
         rate = 8000

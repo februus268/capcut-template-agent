@@ -20,6 +20,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from src.tools.capcut_ai import AI_HANDOFF_NAME
 from src.tools.edit_effects import QUICK_MOTIONS, motion_pose, transition_pose
+from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, LYRIC_FONT, lyric_entry_frames
 from src.tools.run_checkpoint import atomic_text
 from src.tools.timeline import Timeline
 
@@ -258,15 +259,24 @@ def export_draft(
 
         if timeline.lyrics:
             project.add_track(cc.TrackType.text, "Lời bài hát")
+            lyric_x, lyric_y = LYRIC_CENTER[0] * 2 - 1, 1 - LYRIC_CENTER[1] * 2
+            lyric_color = tuple(value / 255 for value in ImageColor.getrgb(LYRIC_COLOR))
             for cue in timeline.lyrics:
                 start = micros(cue.start_frame)
                 duration_us = micros(cue.end_frame) - start
                 lyric = cc.TextSegment(
                     cue.text, cc.Timerange(start, duration_us),
-                    style=cc.TextStyle(size=8, align=1, bold=True, auto_wrapping=True, max_line_width=0.79),
-                    clip_settings=cc.ClipSettings(transform_y=-0.40),
-                    border=cc.TextBorder(width=8.0, alpha=0.8),
+                    style=cc.TextStyle(size=10, align=1, bold=True, italic=True, color=lyric_color,
+                                       auto_wrapping=True, max_line_width=0.65),
+                    clip_settings=cc.ClipSettings(transform_x=lyric_x, transform_y=lyric_y),
+                    shadow=cc.TextShadow(alpha=0.85, diffuse=32.0, distance=3.0),
                 )
+                if entry_frames := lyric_entry_frames(cue.end_frame - cue.start_frame):
+                    entry_us = micros(cue.start_frame + entry_frames) - start
+                    lyric.add_keyframe(cc.KeyframeProperty.alpha, 0, 0.82)
+                    lyric.add_keyframe(cc.KeyframeProperty.alpha, entry_us, 1.0)
+                    lyric.add_keyframe(cc.KeyframeProperty.position_y, 0, lyric_y - 0.01)
+                    lyric.add_keyframe(cc.KeyframeProperty.position_y, entry_us, lyric_y)
                 project.add_segment(lyric, "Lời bài hát")
 
         if timeline.template_kind == "capcut_ai":
@@ -284,6 +294,25 @@ def export_draft(
             if HOOK_FONT_LICENSE.is_file():
                 shutil.copyfile(HOOK_FONT_LICENSE, media / HOOK_FONT_LICENSE.name)
             style_hook_captions(content, target / relative_font)
+        if timeline.lyrics and LYRIC_FONT.is_file():
+            relative_font = Path("media") / LYRIC_FONT.name
+            shutil.copyfile(LYRIC_FONT, stage / relative_font)
+            license_file = LYRIC_FONT.with_name("OFL-Lora.txt")
+            if license_file.is_file():
+                shutil.copyfile(license_file, media / license_file.name)
+            font_path = (target / relative_font).as_posix()
+            lyric_ids = {
+                segment["material_id"] for track in content["tracks"] if track.get("name") == "Lời bài hát"
+                for segment in track["segments"]
+            }
+            for material in content["materials"]["texts"]:
+                if material["id"] not in lyric_ids:
+                    continue
+                native = json.loads(material["content"])
+                style = native["styles"][0]
+                style.update(font={"id": "", "path": font_path},
+                             range=[0, len(native["text"].encode("utf-16-le")) // 2])
+                material.update(content=json.dumps(native, ensure_ascii=False), font_path=font_path, font_name="Lora")
         for group in ("videos", "audios"):
             for material in content["materials"][group]:
                 rel = Path(material["path"]).relative_to(stage)

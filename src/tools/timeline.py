@@ -3,12 +3,12 @@
 from math import ceil
 from typing import Literal, cast
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.schemas.state import MOTION_ARCHETYPES, AgentState, BeatSlot, SeoHashtag, SeoTitle, TemplateBlueprint
 from src.tools.beat_analyzer import RAPID_SLOT_SECONDS
 from src.tools.edit_effects import FLASH_SECONDS, MOTIONS, TRANSITIONS, Motion, Transition
-from src.tools.lyrics import LyricFrameCue, align_lyrics
+from src.tools.lyrics import LyricFrameCue, align_lyrics, clean_lyric_text
 
 FPS = 30
 TRANSITION_FRAMES: dict[Transition, int] = {
@@ -54,6 +54,11 @@ class Timeline(BaseModel):
     main_drop_frame: int | None = None
     slots: list[TimelineSlot]
     lyrics: list[LyricFrameCue] = Field(default_factory=list)
+
+    @field_validator("lyrics")
+    @classmethod
+    def clean_caption_tracks(cls, cues: list[LyricFrameCue]) -> list[LyricFrameCue]:
+        return [cue.model_copy(update={"text": text}) for cue in cues if (text := clean_lyric_text(cue.text))]
 
 
 def _directed_edit(

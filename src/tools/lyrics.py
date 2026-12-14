@@ -14,10 +14,31 @@ from src.schemas.state import LyricCue
 
 LYRICS_NAME = "lyrics.srt"
 MAX_LYRIC_BYTES = 256 * 1024
+LYRIC_CENTER = (510 / 1080, 1350 / 1920)
+LYRIC_COLOR = "#F0F4FF"
+LYRIC_FONT = Path(__file__).resolve().parents[2] / "assets" / "fonts" / "Lora-Italic[wght].ttf"
 logger = logging.getLogger(__name__)
 LRC_TAG = re.compile(r"\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]")
 SRT_TIME = r"(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})"
 SRT_RANGE = re.compile(SRT_TIME + r"\s*-->\s*" + SRT_TIME)
+CAPTION_MARKUP = re.compile(r"</?(?:b|i|u|s|font|v|c|ruby|rt)\b[^>]*>", re.I)
+SOUND_LABELS = re.compile(
+    r"[\[(]\s*(?:âm nhạc|nhạc(?: nền| dạo| phát)?|tiếng nhạc|vỗ tay|tiếng vỗ tay|tiếng cười"
+    r"|music(?: playing)?|background music|instrumental(?: music)?|applause|laughter)\s*[\])]",
+    re.I,
+)
+
+
+def clean_lyric_text(text: str) -> str:
+    """Remove subtitle notation and sound labels while preserving sung words."""
+    text = CAPTION_MARKUP.sub("", unescape(text))
+    text = SOUND_LABELS.sub(" ", text)
+    text = re.sub(r">{2,}|^[ \t]*[»›]+", " ", text, flags=re.M).replace("♪", "").replace("♫", "")
+    return " ".join(text.split()) if any(char.isalpha() for char in text) else ""
+
+
+def lyric_entry_frames(duration: int) -> int:
+    return min(4, max(1, duration // 3)) if duration > 1 else 0
 
 
 class LyricFrameCue(BaseModel):
@@ -40,7 +61,7 @@ def _srt_cues(content: str) -> list[LyricCue]:
         match = SRT_RANGE.match(lines[0].strip()) if lines else None
         if not match:
             raise ValueError("Mốc thời gian trong tệp SRT không hợp lệ.")
-        text = re.sub(r"</?(?:b|i|u|s|font)\b[^>]*>", "", "\n".join(lines[1:]), flags=re.I).strip()
+        text = clean_lyric_text("\n".join(lines[1:]))
         if text:
             cues.append(LyricCue(start_ms=_clock(match.groups()[:4]), end_ms=_clock(match.groups()[4:]), text=text))
     return cues
@@ -53,7 +74,7 @@ def _lrc_cues(content: str) -> list[LyricCue]:
     for line in content.splitlines():
         tags = list(LRC_TAG.finditer(line))
         if tags:
-            text = re.sub(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>", "", line[tags[-1].end():]).strip()
+            text = clean_lyric_text(re.sub(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>", "", line[tags[-1].end():]))
             for tag in tags:
                 time = (int(tag[1]) * 60 + int(tag[2])) * 1000 + int((tag[3] or "").ljust(3, "0")) - offset
                 lines[time] = text
@@ -97,8 +118,8 @@ def _youtube_cues(data: bytes) -> list[LyricCue]:
         if type(start) is not int or type(duration) is not int or start < 0 or duration <= 0:
             continue
         parts = (part.get("utf8") for part in event["segs"] if isinstance(part, dict))
-        text = " ".join(unescape("".join(part for part in parts if isinstance(part, str))).split())
-        if len(text) > 300 or not re.search(r"[^\W\d_]", text) or re.fullmatch(r"\[[^\]]*\]", text):
+        text = clean_lyric_text("".join(part for part in parts if isinstance(part, str)))
+        if not text or len(text) > 300 or re.fullmatch(r"\[[^\]]*\]", text):
             continue
         cues.append(LyricCue(start_ms=start, end_ms=start + duration, text=text))
     return sorted(cues, key=lambda cue: cue.start_ms)
@@ -146,11 +167,14 @@ def align_lyrics(
     """Rebase lyrics to the excerpt and keep one editable, non-overlapping layer."""
     aligned = []
     for index, cue in enumerate(cues):
+        text = clean_lyric_text(cue.text)
+        if not text:
+            continue
         next_start = cues[index + 1].start_ms if index + 1 < len(cues) else cue.end_ms
         left = max(0, round((cue.start_ms / 1000 - start) * fps))
         right = min(last_frame, round((min(cue.end_ms, next_start, end * 1000) / 1000 - start) * fps))
         if left < right:
-            aligned.append(LyricFrameCue(start_frame=left, end_frame=right, text=cue.text))
+            aligned.append(LyricFrameCue(start_frame=left, end_frame=right, text=text))
     return aligned
 
 

@@ -9,39 +9,47 @@ from textwrap import fill
 import numpy as np
 from moviepy import AudioFileClip, VideoClip
 from numpy.typing import NDArray
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from src.tools.edit_effects import Pose, motion_pose, transition_pose
+from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, LYRIC_FONT, lyric_entry_frames
 from src.tools.timeline import FLASH_SECONDS, Motion, Timeline
 
-LYRIC_FONT = Path(__file__).resolve().parents[2] / "assets" / "fonts" / "BeVietnamPro-Bold.ttf"
-
-
 def _lyric_overlay(text: str, width: int, height: int) -> Image.Image:
-    size = max(9, round(width * 0.047))
+    size = max(9, round(width * 0.052))
 
     def load_font(px: int) -> ImageFont.FreeTypeFont:
         if LYRIC_FONT.is_file():
-            return ImageFont.truetype(LYRIC_FONT, px)
+            font = ImageFont.truetype(LYRIC_FONT, px)
+            font.set_variation_by_axes([700])
+            return font
         return ImageFont.load_default(size=px)
 
     font = load_font(size)
-    limit = round(width * 0.78)
+    limit = round(width * 0.65)
+    halo = max(2, round(width * 0.009))
+    padding = 3 * halo
     chars = max(8, int(limit / max(1, font.getlength("a"))))
     wrapped = "\n".join(fill(row, width=chars) for row in text.splitlines())
     with Image.new("L", (1, 1)) as probe:
         measure = ImageDraw.Draw(probe)
-        stroke = max(1, size // 20)
-        bounds = measure.multiline_textbbox((0, 0), wrapped, font=font, align="center", stroke_width=stroke)
-        fit = min(1.0, limit / max(1, bounds[2] - bounds[0]), height * 0.18 / max(1, bounds[3] - bounds[1]))
+        bounds = measure.multiline_textbbox((0, 0), wrapped, font=font, align="center")
+        fit = min(1.0, limit / max(1, bounds[2] - bounds[0]), height * 0.11 / max(1, bounds[3] - bounds[1]))
         if fit < 1.0:
             font = load_font(max(6, int(size * fit)))
-            bounds = measure.multiline_textbbox((0, 0), wrapped, font=font, align="center", stroke_width=stroke)
+            bounds = measure.multiline_textbbox((0, 0), wrapped, font=font, align="center")
     left, top, right, bottom = floor(bounds[0]), floor(bounds[1]), ceil(bounds[2]), ceil(bounds[3])
-    overlay = Image.new("RGBA", (right - left, bottom - top))
+    overlay = Image.new("RGBA", (right - left + 2 * padding, bottom - top + 2 * padding))
+    x, y = padding - left, padding - top
+    with Image.new("L", overlay.size) as shadow:
+        ImageDraw.Draw(shadow).multiline_text(
+            (x, y + halo // 2), wrapped, font=font, align="center", fill=235,
+            stroke_width=max(1, halo // 2), stroke_fill=235,
+        )
+        with shadow.filter(ImageFilter.GaussianBlur(halo)) as softened:
+            overlay.putalpha(softened)
     ImageDraw.Draw(overlay).multiline_text(
-        (-left, -top), wrapped, font=font, align="center", fill="white", stroke_width=stroke,
-        stroke_fill=(0, 0, 0, 220),
+        (x, y), wrapped, font=font, align="center", fill=LYRIC_COLOR,
     )
     return overlay
 
@@ -127,8 +135,16 @@ def render_preview(
             cue = timeline.lyrics[lyric_index]
             with Image.fromarray(pixels) as picture:
                 overlay = lyric_overlay(cue.text, picture.width, picture.height)
-                position = ((picture.width - overlay.width) // 2, round(picture.height * 0.70) - overlay.height // 2)
-                picture.paste(overlay, position, overlay)
+                entry_frames = lyric_entry_frames(cue.end_frame - cue.start_frame)
+                elapsed = frame - cue.start_frame
+                settle = (1 - elapsed / entry_frames) ** 2 if elapsed < entry_frames else 0
+                position = (round(picture.width * LYRIC_CENTER[0] - overlay.width / 2),
+                            round(picture.height * (LYRIC_CENTER[1] + 0.005 * settle) - overlay.height / 2))
+                if settle:
+                    with overlay.getchannel("A").point(lambda alpha: round(alpha * (1 - 0.18 * settle))) as mask:
+                        picture.paste(overlay, position, mask)
+                else:
+                    picture.paste(overlay, position, overlay)
                 return np.array(picture)
         return pixels
 
