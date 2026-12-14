@@ -19,15 +19,13 @@ Turn a trending sound, a YouTube or TikTok link, or a local MP3 into a vertical 
 - **Vertical visuals and varied editing.** Pillow fits generated backgrounds to 1080×1920 and renders 48–56 px lower-center overlays with luminance-adaptive contrast. The image pipeline tries 9router, Gemini, and Pollinations Flux in that order when their credentials are configured. The shared edit plan offers 10 transitions and 10 motion choices. It uses clean cuts, saves flash for major accents, and can choose an upward push, rotational reveal, or snap pan at a beat or transformation. Lyric and lifestyle templates can use longer holds, gentle lifts, pull-backs and dissolves.
 - **Shared edit plan and resumable delivery.** A versioned 30 fps timeline drives the preview, CapCut draft, Vietnamese editing guide and Final Cut Pro interchange. The pipeline checkpoints the approved blueprint and completed slots, retains the full ZIP locally, and prepares a lighter upload if the full ZIP exceeds 20 MiB. A failed upload can be retried from the checkpoint without generating any assets again.
 
-### Template archetypes
+### Template modes in Februus
 
-| Archetype | Creative direction |
+| Studio option | What Februus prepares |
 | --- | --- |
-| `ai_transformation` | Paired everyday and transformed shots of the same subject, with a text-free beat-drop reveal. |
-| `ai_video_motion` | Dynamic framing and camera-motion prompts with text-free frames. |
-| `pure_beat_sync` | Cohesive, text-free images cut to the music. |
-| `hook_only` | A Vietnamese Gen-Z hook of up to eight words on slide one, followed by clean frames. |
-| `lyric_vibe` | Short, original Vietnamese lines inspired by the lyrical mood, with at least 40% of slides text-free. |
+| **Mẫu thường → Theo xu hướng** (Trend-based) | An editable template shaped by the sound and creative brief. Review the suggested number of replaceable photo slots before rendering. |
+| **Mẫu thường → Lời bài hát** (Timed lyrics) | An editable template with the selected recording’s lyrics aligned to the audio excerpt. Februus can find a song by name and use its Vietnamese timed captions. You can also provide an LRC or SRT file for the exact recording. |
+| **Mẫu AI** (AI authoring) | A one-photo Before/After authoring bundle with an illustrative reveal and `capcut_ai_handoff.json`. The creator sets up the native AI action in CapCut when authoring access is available. |
 
 ## System architecture
 
@@ -35,9 +33,12 @@ Turn a trending sound, a YouTube or TikTok link, or a local MP3 into a vertical 
 graph TD
     Auto["Auto or daily run"] --> Hunter["trend_hunter · Creative Center trends and YouTube audio"]
     Custom["Custom URL or idea"] --> Hunter
+    Studio["Februus · standard or AI mode"] --> Hunter
     Manual["Local MP3 and theme"] --> Beats["beat_analyzer"]
     Hunter --> Beats
-    Beats --> Director["director_agent"]
+    Beats -->|Standard Studio templates| Review["Review and approve photo count"]
+    Review --> Director["director_agent"]
+    Beats -->|CLI and AI authoring| Director
     Examples["data/winning_templates.json"] --> Director
     Learn["--learn or weekly daily refresh"] --> Benchmarks["data/capcut_benchmarks.json"]
     Benchmarks --> Director
@@ -146,13 +147,15 @@ Set `OPENAI_FALLBACK_MODELS` to comma-separated chat model IDs from your 9router
 
 ### Februus Creator Workspace
 
-On Windows, start `run_ui.bat` to open Februus. The left pane holds the source, template type, creative brief, presets, and saved runs. **Mẫu thường** generates one editable draft and lets the Director select its style. **Mẫu AI** prepares one 9:16 Before/After authoring bundle with a sample photo, a matched demonstration image, a beat-aligned timeline, and `capcut_ai_handoff.json`. The handoff describes how to bind one photo input to CapCut's AI action and test regeneration with a second photo. The included draft and preview use the demonstration image while the native binding awaits CapCut authoring access.
+On Windows, start `run_ui.bat` to open Februus. Choose **Tự động** for automatic discovery or **Dán link** to use a specific recording. Add an optional creative brief and select a template mode in the left pane.
 
 The center shows live LangGraph progress, CapCut SEO suggestions, and the timed storyboard. The right pane has a 9:16 monitor, FCPXML and ZIP downloads, the Telegram receipt, and the CapCut draft folder action. Use **Lượt chạy đã lưu** and **Thử lại từ bước lỗi** to resume a checkpoint.
 
-For line-by-line lyrics, choose **Mẫu thường → Lời bài hát**. In **Tự động**, optionally enter the song name to find that recording on YouTube. Februus uses Vietnamese timed captions from the selected upload when available. You can also choose **Dán link** to select the exact recording and optionally supply a UTF-8 `.lrc` or `.srt` timed against that video. Februus rebases the cues to the chosen excerpt. The ZIP includes `lyrics.srt` and imports as an editable CapCut lyrics layer.
+For **Mẫu thường → Lời bài hát**, enter the song name under **Tự động** or paste the exact recording under **Dán link**. If the recording has no readable Vietnamese timed captions, use another upload or attach a UTF-8 `.lrc` or `.srt` in link mode. The ZIP includes `lyrics.srt`, rebased to the excerpt, and imports as an editable CapCut lyrics layer.
 
 For **Mẫu thường**, click **Phân tích & đề xuất** to choose the audio and analyze its beats. Review **Số ảnh** in the center pane. **Tự động** proposes a count based on the theme and analyzed rhythm, with up to 19 for an energetic multi-angle showcase. Choose a different count if needed, then click **Xác nhận và dựng**. The draft uses the approved count, and the original audio excerpt is preserved. Pending reviews remain available in saved runs.
+
+For **Mẫu AI**, click **Chuẩn bị mẫu AI**. The bundle includes a sample photo, a matched After image, and a beat-aligned timeline. Use the handoff to bind the photo slot to CapCut's AI action and test regeneration with a second photo once authoring access is available.
 
 To import a ZIP downloaded from Telegram, open **Nhập ZIP vào CapCut** above the preview, select or drop the ZIP, and click **Nhập draft**. Close CapCut before importing so the draft can be registered under **Projects**. If it was open, close it and click **Nhập draft** again with the same ZIP to finish registration. The web importer and Windows launcher use the same draft pipeline and reuse an existing draft for the same ZIP.
 
@@ -170,9 +173,9 @@ If the local launcher is missing from a fresh clone, run `python -m src.tools.st
 
 The launchers are local files ignored by Git. In a fresh clone, the CLI commands in the table provide the same modes.
 
-### Choose a template style
+### Override the creative direction in the CLI
 
-`--archetype` selects one of the five styles in the table above. In automatic mode, the hunter still selects the sound and the Director applies your chosen style. The flag also works with a custom link, local MP3, or daily run. Leave it empty or omit it for automatic style selection.
+`--archetype` overrides the Director’s creative style for an automatic run, custom link, local MP3, or daily run. Available values are `ai_transformation`, `ai_video_motion`, `pure_beat_sync`, `hook_only`, and `lyric_vibe`. Omit it to let the Director choose. The CLI’s `lyric_vibe` supplies an editorial direction. Choose **Mẫu thường → Lời bài hát** in Februus to find and align the recording’s timed lyrics. Choose **Mẫu AI** in Februus for the native-effect authoring handoff.
 
 ```sh
 python main.py --auto --archetype hook_only

@@ -43,8 +43,13 @@ st.html(ROOT / "src" / "studio.css")
 
 
 @st.cache_resource
-def jobs() -> StudioJobs:
+def _cached_jobs(implementation_id: int) -> StudioJobs:
     return StudioJobs()
+
+
+def jobs() -> StudioJobs:
+    # A source reload can leave the previous job manager in Streamlit's cache.
+    return _cached_jobs(id(StudioJobs))
 
 
 @st.cache_data(ttl=10, show_spinner=False)
