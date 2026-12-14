@@ -16,3 +16,4 @@ playwright
 imageio-ffmpeg
 filelock
 tzdata
+streamlit>=1.68,<2

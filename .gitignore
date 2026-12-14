@@ -2,6 +2,7 @@
 # Local Windows launchers and daily state
 *.bat
 /data/last_run.json
+/data/processed_audio.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -4,6 +4,8 @@ import argparse
 import json
 import logging
 import os
+import subprocess
+import sys
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -19,6 +21,7 @@ from src.schemas.state import TEMPLATE_ARCHETYPES, AgentState
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent
 LAST_RUN_PATH = ROOT / "data" / "last_run.json"
+RUNS_PATH = ROOT / "output" / ".runs"
 DAILY_SKIP_MESSAGE = "Already generated today's CapCut template bundle. Skipping."
 
 
@@ -54,12 +57,44 @@ def _run_once(state: AgentState) -> int:
 
     try:
         result = run_workflow(state)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, Timeout) as exc:
         logger.error("%s", exc)
         return 1
 
-    print(f"ZIP archive: {result['archive_path']}")
-    print(f"Telegram message ID: {result['telegram_message_id']}")
+    if archive_path := result.get("archive_path"):
+        print(f"ZIP archive: {archive_path}")
+    if draft_path := result.get("capcut_draft_path"):
+        print(f"CapCut Desktop draft: {draft_path}")
+    else:
+        print(f"Telegram message ID: {result['telegram_message_id']}", flush=True)
+        if state.get("open_capcut_after_delivery"):
+            return _open_delivery_draft(result)
+    return 0
+
+
+def _open_delivery_draft(result: AgentState) -> int:
+    from zipfile import BadZipFile
+
+    from src.tools.capcut_draft import open_delivered_bundle
+
+    bundle = result.get("capcut_import_zip")
+    run_dir = result.get("run_dir")
+    if bundle is None:
+        logger.error("The exact delivered ZIP is unavailable locally. Use Import-CapCut-ZIP.cmd on the Telegram attachment.")
+        return 1
+    try:
+        draft = open_delivered_bundle(bundle)
+    except (OSError, RuntimeError, ValueError, KeyError, BadZipFile, Timeout, subprocess.SubprocessError) as exc:
+        logger.error("Telegram delivery succeeded, but the CapCut editor could not be opened. %s", exc)
+        if run_dir:
+            logger.info('Retry the local import with python main.py --resume "%s" --open-capcut', run_dir)
+        return 1
+    print(f"CapCut draft opened: {draft}", flush=True)
+    if bundle.parent == run_dir:
+        try:
+            bundle.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove the temporary CapCut import copy at %s.", bundle)
     return 0
 
 
@@ -93,6 +128,19 @@ def _run_auto(state: AgentState) -> int:
     return _run_once(state) if _check_9router() else 1
 
 
+def _refresh_benchmarks(today: date, *, force: bool = False) -> int:
+    from src.tools.capcut_learner import refresh_capcut_benchmarks
+
+    try:
+        count = refresh_capcut_benchmarks(today, force=force)
+    except (OSError, ValueError, Timeout) as exc:
+        logger.warning("Could not refresh CapCut benchmarks (%s).", type(exc).__name__)
+        return 1
+    if count:
+        logger.info("Updated CapCut benchmarks with %d public templates.", count)
+    return int(count == 0)
+
+
 def _run_daily(state: AgentState | None = None) -> int:
     tz_name = os.getenv("CAPCUT_TIMEZONE", "Asia/Bangkok").strip() or "Asia/Bangkok"
     try:
@@ -103,24 +151,27 @@ def _run_daily(state: AgentState | None = None) -> int:
     try:
         LAST_RUN_PATH.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(LAST_RUN_PATH.with_suffix(".json.lock"), timeout=0):
-            last_attempt, last_success = _last_run_dates()
+            _, last_success = _last_run_dates()
             today = datetime.now(timezone).date()
-            if today in (last_attempt, last_success):
-                logger.info(DAILY_SKIP_MESSAGE if today == last_success else
-                            "Already attempted today's CapCut daily run. Skipping.")
+            if today == last_success:
+                logger.info(DAILY_SKIP_MESSAGE)
                 return 0
 
-            logger.info("Waiting 15 seconds for Wi-Fi and 9router to initialize.")
-            time.sleep(15)
-            if not _check_9router():
+            directory = RUNS_PATH / f"daily-{today.isoformat()}"
+            fresh_run = not (directory / "state.json").is_file()
+            if fresh_run:
+                logger.info("Waiting 15 seconds for Wi-Fi and 9router to initialize.")
+                time.sleep(15)
+            _refresh_benchmarks(datetime.now(timezone).date())
+            if fresh_run and not _check_9router():
                 return 1
             today = datetime.now(timezone).date()
-            if today in (last_attempt, last_success):
-                logger.info(DAILY_SKIP_MESSAGE if today == last_success else
-                            "Already attempted today's CapCut daily run. Skipping.")
+            if today == last_success:
+                logger.info(DAILY_SKIP_MESSAGE)
                 return 0
+            directory = RUNS_PATH / f"daily-{today.isoformat()}"
             _save_run_dates(today, last_success)
-            result = _run_once(state or {})
+            result = _run_once({**(state or {}), "run_dir": directory})
             if result == 0:
                 _save_run_dates(today, datetime.now(timezone).date())
             return result
@@ -148,7 +199,16 @@ def main() -> int:
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--auto", action="store_true", help="Find a trend and run once immediately")
-    mode.add_argument("--daily", action="store_true", help="Attempt the autonomous pipeline once per calendar day")
+    mode.add_argument("--daily", action="store_true", help="Complete or resume one bundle per calendar day")
+    mode.add_argument("--learn", action="store_true", help="Refresh public CapCut template benchmarks")
+    mode.add_argument("--resume", type=Path, metavar="RUN_DIR", help="Resume a saved render or pending upload")
+    mode.add_argument("--resend-zip", type=Path, metavar="ZIP", help="Send an existing ZIP without rendering")
+    mode.add_argument("--draft-from-zip", type=Path, metavar="ZIP", help="Convert an existing bundle into an editable draft")
+    mode.add_argument("--import-capcut", nargs="?", const=True, type=Path, metavar="ZIP",
+                      help="Select or import a Telegram ZIP into CapCut Desktop")
+    mode.add_argument("--register-draft", type=Path, metavar="DIR", help="Add a generated draft to CapCut's project list")
+    parser.add_argument("--draft-root", type=Path, metavar="DIR", help="Write a CapCut Desktop draft into this folder")
+    parser.add_argument("--open-capcut", action="store_true", help="Import and open the delivered ZIP in CapCut on Windows")
     args = parser.parse_args()
 
     if args.audio_path is not None and args.audio is not None:
@@ -157,6 +217,32 @@ def main() -> int:
     has_manual_args = audio_path is not None or args.theme is not None
     custom_url = (args.url or "").strip()
     custom_idea = (args.idea or "").strip()
+    if args.learn and (has_manual_args or custom_url or custom_idea or args.archetype or args.draft_root):
+        parser.error("--learn refreshes the CapCut benchmark cache without running a template job.")
+    if args.draft_from_zip and not args.draft_root:
+        parser.error("--draft-from-zip requires --draft-root.")
+    if args.draft_root and (args.resume or args.resend_zip or args.daily or args.register_draft):
+        parser.error("Choose --draft-root for a fresh on-demand run or use --draft-from-zip.")
+    if args.open_capcut and (not (args.auto or args.resume) or args.draft_root):
+        parser.error("Use --open-capcut with --auto or --resume, without --draft-root.")
+    if (args.draft_from_zip or args.register_draft or args.import_capcut) and (
+        has_manual_args or custom_url or custom_idea or args.archetype
+    ):
+        parser.error("Draft conversion and registration use the existing timeline without creative inputs.")
+    if args.draft_root or args.open_capcut:
+        from importlib.util import find_spec
+
+        if args.open_capcut and sys.platform != "win32":
+            parser.error("--open-capcut requires CapCut Desktop on Windows.")
+        if find_spec("pycapcut") is None or (args.open_capcut and find_spec("cv2") is None):
+            parser.error("Install the CapCut Desktop dependencies with pip install -r requirements-capcut.txt.")
+        if args.open_capcut:
+            from src.tools.capcut_draft import default_draft_root
+
+            if not (default_draft_root() / "root_meta_info.json").is_file():
+                parser.error("Open CapCut Desktop once so it initializes its default project library.")
+    if (args.resume or args.resend_zip) and (has_manual_args or custom_url or custom_idea or args.archetype):
+        parser.error("Use --resume or --resend-zip without creative inputs.")
     if (custom_url or custom_idea) and (has_manual_args or args.daily):
         parser.error("Use --url and --idea for on-demand trend runs only.")
     if has_manual_args and (args.auto or args.daily):
@@ -168,8 +254,105 @@ def main() -> int:
     state: AgentState = {}
     if args.archetype:
         state["forced_archetype"] = args.archetype
+    if args.draft_root:
+        state["draft_root"] = args.draft_root.resolve()
+    if args.open_capcut:
+        state["open_capcut_after_delivery"] = True
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    if args.learn:
+        load_dotenv(ROOT / ".env")
+        tz_name = os.getenv("CAPCUT_TIMEZONE", "Asia/Bangkok").strip() or "Asia/Bangkok"
+        try:
+            return _refresh_benchmarks(datetime.now(ZoneInfo(tz_name)).date(), force=True)
+        except ZoneInfoNotFoundError:
+            logger.error("Unknown CAPCUT_TIMEZONE %s", tz_name)
+            return 1
+    if args.import_capcut:
+        from zipfile import BadZipFile
+
+        from src.tools.capcut_draft import default_draft_root, import_capcut_bundle
+
+        bundle = args.import_capcut
+        if bundle is True:
+            try:
+                from tkinter import Tk, TclError, filedialog
+            except ImportError:
+                parser.error("Pass a ZIP path because the file picker is unavailable.")
+            try:
+                picker = Tk()
+                picker.withdraw()
+                try:
+                    selected = filedialog.askopenfilename(
+                        parent=picker, title="Chọn gói CapCut nhận từ Telegram",
+                        filetypes=[("CapCut ZIP", "*.zip")],
+                    )
+                finally:
+                    picker.destroy()
+            except TclError:
+                parser.error("Pass a ZIP path because the file picker is unavailable.")
+            if not selected:
+                return 0
+            bundle = Path(selected)
+        try:
+            draft_root = args.draft_root or default_draft_root()
+            draft, registered = import_capcut_bundle(bundle, draft_root)
+        except (OSError, RuntimeError, ValueError, KeyError, BadZipFile, subprocess.SubprocessError) as exc:
+            logger.error("Could not import CapCut bundle (%s).", exc)
+            return 1
+        print(f"CapCut Desktop draft: {draft}")
+        if registered:
+            print("Draft ready under CapCut Desktop > Projects.")
+        else:
+            print("Close CapCut and select the same ZIP again to finish registration.")
+        return 0 if registered else 1
+    if args.register_draft:
+        from src.tools.capcut_draft import register_draft
+
+        try:
+            added = register_draft(args.register_draft)
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            logger.error("Could not register CapCut draft (%s).", exc)
+            return 1
+        print("Draft added to CapCut." if added else "Draft already registered in CapCut.")
+        return 0
+    if args.draft_from_zip:
+        from zipfile import BadZipFile
+
+        from src.tools.capcut_draft import draft_from_bundle
+
+        try:
+            draft = draft_from_bundle(args.draft_from_zip, state["draft_root"])
+        except (OSError, RuntimeError, ValueError, KeyError, BadZipFile) as exc:
+            logger.error("Could not build CapCut draft (%s).", exc)
+            return 1
+        print(f"CapCut Desktop draft: {draft}")
+        return 0
+    if args.resume:
+        load_dotenv(ROOT / ".env")
+        directory = args.resume.resolve()
+        if not (directory / "state.json").is_file():
+            parser.error(f"No saved CapCut checkpoint in {directory}.")
+        return _run_once({**state, "run_dir": directory})
+    if args.resend_zip:
+        from zipfile import BadZipFile
+
+        from src.tools.packager import resend_zip
+        from src.tools.run_checkpoint import read_delivery
+
+        try:
+            archive = args.resend_zip.resolve(strict=True)
+            for directory in (archive.parent / ".runs").glob("*/"):
+                record = read_delivery(directory)
+                if record and archive.name in (record["archive"], record["upload"]):
+                    load_dotenv(ROOT / ".env")
+                    return _run_once({"run_dir": directory})
+            message_id = resend_zip(archive)
+        except (OSError, RuntimeError, ValueError, BadZipFile) as exc:
+            logger.error("%s", exc)
+            return 1
+        print(f"Telegram message ID: {message_id}")
+        return 0
     if audio_path is not None:
         state.update(audio_path=audio_path, theme=theme)
         return _run_once(state)

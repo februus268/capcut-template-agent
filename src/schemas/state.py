@@ -3,8 +3,9 @@
 from math import isclose
 from pathlib import Path
 from typing import Annotated, Literal, NotRequired, Self, get_args
+from unicodedata import normalize
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator
 from typing_extensions import TypedDict
 
 
@@ -46,6 +47,8 @@ TemplateArchetype = Literal[
 TEMPLATE_ARCHETYPES = get_args(TemplateArchetype)
 TEXT_FREE_ARCHETYPES = frozenset({"ai_transformation", "ai_video_motion", "pure_beat_sync"})
 MOTION_ARCHETYPES = frozenset({"ai_transformation", "ai_video_motion"})
+SeoTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+SeoHashtag = Annotated[str, StringConstraints(strip_whitespace=True, max_length=32, pattern=r"^#\w+$")]
 
 
 class TemplateBlueprint(BaseModel):
@@ -56,9 +59,23 @@ class TemplateBlueprint(BaseModel):
     theme: Annotated[str, Field(min_length=1)]
     scenes: Annotated[list[SceneBlueprint], Field(min_length=1)]
     archetype: TemplateArchetype = "hook_only"
+    hook_candidates_vi: list[str] = Field(default_factory=list, max_length=5)
+    seo_titles: list[SeoTitle] = Field(default_factory=list, max_length=3)
+    seo_hashtags: list[SeoHashtag] = Field(default_factory=list, max_length=5)
     capcut_ai_effect_tip: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = (
         "Đặt từng ảnh đúng mốc nhạc rồi xem lại nhịp cắt trong CapCut."
     )
+
+    @field_validator("seo_titles", "seo_hashtags")
+    @classmethod
+    def validate_seo_suggestions(cls, values: list[str], info: ValidationInfo) -> list[str]:
+        normalized = [normalize("NFC", " ".join(value.split())) for value in values]
+        expected_count = 3 if info.field_name == "seo_titles" else 5
+        if normalized and len(normalized) != expected_count:
+            raise ValueError(f"Expected {expected_count} SEO suggestions.")
+        if len({value.casefold() for value in normalized}) != len(normalized):
+            raise ValueError("SEO suggestions must be distinct.")
+        return normalized
 
     def with_archetype_pacing(self) -> Self:
         """Apply the caption layout before any copy review or rendering."""
@@ -86,6 +103,18 @@ class TemplateBlueprint(BaseModel):
         return self.model_copy(update={"scenes": scenes})
 
 
+class WinningTemplateExample(BaseModel):
+    """A creator-curated reference example for the Director."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    theme: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    archetype: TemplateArchetype
+    hook: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
+    slot_count: Annotated[int, Field(ge=1)]
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=400)]
+
+
 class TrendTrack(BaseModel):
     """Metadata for a selected YouTube or TikTok video."""
 
@@ -95,6 +124,7 @@ class TrendTrack(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     view_count: Annotated[int, Field(ge=0)]
     duration: Annotated[float, Field(gt=0)] | None
+    upload_date: str | None = None
 
 
 class TrendCreative(BaseModel):
@@ -113,12 +143,20 @@ class TrendHunterUpdate(TypedDict):
     visual_style: str
     trend_track: TrendTrack
     trend_context: str
+    trend_source: str
+    trend_url: str
+    audio_fingerprint: list[int]
+    working_audio_path: Path
+    lyric_cues: NotRequired[list["LyricCue"]]
 
 
 class BeatAnalysisUpdate(TypedDict):
     bpm: float | None
     audio_duration: float
     beat_drop_timestamps: list[float]
+    main_drop_timestamp: float | None
+    strong_beat_timestamps: list[float]
+    cut_timestamps: list[float]
     slots: list[BeatSlot]
 
 
@@ -128,6 +166,7 @@ CopyArchetype = Literal["upbeat", "chill", "slow"]
 class DirectorUpdate(TypedDict):
     blueprint: TemplateBlueprint
     copy_archetype: NotRequired[CopyArchetype]
+    directed_effects: NotRequired[bool]
 
 
 class AssetBuildUpdate(TypedDict):
@@ -137,14 +176,37 @@ class AssetBuildUpdate(TypedDict):
     preview_video_path: Path
     rendered_audio_path: Path
     timeline_guide_path: Path
+    timeline_manifest_path: Path
+    fcpxml_path: NotRequired[Path]
 
 
 class DeliveryUpdate(TypedDict):
-    archive_path: Path
+    archive_path: Path | None
     telegram_message_id: int
+    capcut_import_zip: NotRequired[Path | None]
+
+
+class LyricCue(BaseModel):
+    """Lyrics timed against the original audio source, in milliseconds."""
+
+    start_ms: Annotated[int, Field(ge=0)]
+    end_ms: Annotated[int, Field(gt=0)]
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> Self:
+        if self.end_ms <= self.start_ms:
+            raise ValueError("Lyric end must follow its start.")
+        return self
 
 
 class AgentState(TypedDict):
+    template_kind: NotRequired[Literal["standard", "capcut_ai"]]
+    review_image_count: NotRequired[bool]
+    approved_image_count: NotRequired[Annotated[int, Field(strict=True, ge=2)]]
+    lyric_cues: NotRequired[list[LyricCue]]
+    auto_lyrics: NotRequired[bool]
+    lyric_song: NotRequired[str]
     custom_url: NotRequired[str]
     custom_idea: NotRequired[str]
     forced_archetype: NotRequired[str]
@@ -153,10 +215,17 @@ class AgentState(TypedDict):
     visual_style: NotRequired[str]
     trend_track: NotRequired[TrendTrack]
     trend_context: NotRequired[str]
+    trend_source: NotRequired[str]
+    trend_url: NotRequired[str]
+    audio_fingerprint: NotRequired[list[int]]
     bpm: NotRequired[float | None]
     copy_archetype: NotRequired[CopyArchetype]
+    directed_effects: NotRequired[bool]
     audio_duration: NotRequired[float]
     beat_drop_timestamps: NotRequired[list[float]]
+    main_drop_timestamp: NotRequired[float | None]
+    strong_beat_timestamps: NotRequired[list[float]]
+    cut_timestamps: NotRequired[list[float]]
     slots: NotRequired[list[BeatSlot]]
     blueprint: NotRequired[TemplateBlueprint]
     output_dir: NotRequired[str | Path]
@@ -166,5 +235,13 @@ class AgentState(TypedDict):
     preview_video_path: NotRequired[Path]
     rendered_audio_path: NotRequired[Path]
     timeline_guide_path: NotRequired[Path]
-    archive_path: NotRequired[Path]
+    timeline_manifest_path: NotRequired[Path]
+    fcpxml_path: NotRequired[Path]
+    run_dir: NotRequired[Path]
+    draft_root: NotRequired[Path]
+    capcut_draft_path: NotRequired[Path]
+    working_audio_path: NotRequired[Path]
+    archive_path: NotRequired[Path | None]
     telegram_message_id: NotRequired[int]
+    open_capcut_after_delivery: NotRequired[bool]
+    capcut_import_zip: NotRequired[Path | None]

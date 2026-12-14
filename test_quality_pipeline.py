@@ -1,0 +1,809 @@
+"""Offline regression checks for excerpt selection and resumable delivery."""
+
+import json
+import subprocess
+import unittest
+from base64 import b64decode, b64encode
+from datetime import UTC, date, datetime
+from importlib.util import find_spec
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+import numpy as np
+import soundfile as sf
+from httpx import Request, Response
+from imageio_ffmpeg import get_ffmpeg_exe
+from openai import APIStatusError
+from PIL import Image
+from pydantic import ValidationError
+
+from src.agents import director_agent, trend_hunter
+from src.agents.trend_hunter import _trend_score
+from src.graph.workflow import run_workflow
+from src.schemas.state import AgentState, BeatSlot, SceneBlueprint, TemplateBlueprint, TrendTrack
+from src.tools import asset_builder, capcut_learner, llm, packager
+from src.tools.audio_excerpt import excerpts_match, fingerprint_excerpt, has_disruptive_audio_gaps, select_excerpt
+from src.tools.beat_analyzer import _select_clip_cuts, beat_analyzer_node, suggest_image_count
+from src.tools.capcut_desktop import find_project_cover
+from src.tools.capcut_ai import AI_HANDOFF_NAME, CapCutAIHandoff, single_photo_slots, write_ai_handoff
+from src.tools.fcpxml import write_fcpxml
+from src.tools.lyrics import align_lyrics, parse_lyrics, write_lyrics_srt, youtube_lyric_cues
+from src.tools.preview_video import _zoom_factor, render_preview
+from src.tools.run_checkpoint import load_render_checkpoint, read_delivery
+from src.tools.timeline import build_timeline
+
+SEO_TITLES = ["Photo dump Sài Gòn sau mưa", "8 ảnh chill theo nhạc phố", "Mẫu CapCut đi ăn đêm"]
+SEO_TAGS = ["#CapCutViệtNam", "#MẫuCapCut", "#PhotoDump", "#NhạcChill", "#SàiGòn"]
+
+
+class PublishingTests(unittest.TestCase):
+    def test_automatic_lyrics_keep_the_vietnamese_source_timestamps(self):
+        manual_url = "https://www.youtube.com/api/timedtext?lang=vi"
+        translated_url = "https://www.youtube.com/api/timedtext?lang=en&tlang=vi"
+        file = {"events": [
+            {"tStartMs": 21039, "dDurationMs": 1900, "segs": [{"utf8": "Câu thử"}]},
+            {"tStartMs": 23500, "dDurationMs": 1000, "segs": [{"utf8": "[Music]"}]},
+        ]}
+        response = Mock(status_code=200)
+        response.iter_content.return_value = [json.dumps(file).encode()]
+        with patch("src.tools.lyrics.requests.get") as get:
+            get.return_value.__enter__.return_value = response
+            cues = youtube_lyric_cues({
+                "subtitles": {"vi": [{"ext": "json3", "url": manual_url}]},
+                "automatic_captions": {"vi": [{"ext": "json3", "url": translated_url}]},
+            })
+            self.assertEqual(len(cues), 1)
+            self.assertEqual(cues[0].start_ms, 21039)
+            self.assertEqual(align_lyrics(cues, 20.0, 44.0, 30, 720)[0].start_frame, 31)
+            self.assertEqual(get.call_args.args, (manual_url,))
+            self.assertEqual(youtube_lyric_cues({
+                "automatic_captions": {"vi": [{"ext": "json3", "url": translated_url}]},
+            }), [])
+
+    def test_studio_photo_review_preserves_music_and_persists_approval(self):
+        starts = [20.2, 22.3, 25.0, 27.0, 28.0, 29.0, 30.0, 30.6, 31.2, 31.8,
+                  32.4, 33.0, 34.5, 36.0, 37.5, 39.0, 40.5, 41.7, 42.7, 44.2]
+        slots = [BeatSlot(index=i, start_time=left, end_time=right, duration=right - left)
+                 for i, (left, right) in enumerate(zip(starts, starts[1:]), start=1)]
+        analysis = {"slots": slots, "bpm": 128.0, "main_drop_timestamp": 28.0, "cut_timestamps": starts[1:-1]}
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            audio = root / "source.mp3"
+            audio.write_bytes(b"test music")
+            state: AgentState = {"audio_path": audio, "theme": "Khoe xe độ", "review_image_count": True,
+                                 "output_dir": root / "output"}
+            with (
+                patch("src.graph.workflow.beat_analyzer_node", return_value=analysis) as analyze,
+                patch("src.graph.workflow.director_agent_node", side_effect=RuntimeError("Director unavailable")) as direct,
+                patch("src.graph.workflow.asset_builder_node") as render,
+            ):
+                planned = run_workflow(state)
+                self.assertEqual(suggest_image_count(planned)[0], 19)
+                self.assertEqual(suggest_image_count({**planned, "custom_idea": "Ảnh chill"})[0], 4)
+                direct.assert_not_called()
+                render.assert_not_called()
+
+                run_dir = planned["run_dir"]
+                with self.assertRaisesRegex(RuntimeError, "Director unavailable"):
+                    run_workflow({"run_dir": run_dir}, approve_image_count=6)
+                approved = load_render_checkpoint(run_dir)
+                actual = approved["slots"]
+                self.assertEqual(approved["approved_image_count"], 6)
+                self.assertEqual(len(actual), 6)
+                self.assertEqual((actual[0].start_time, actual[-1].end_time), (20.2, 44.2))
+                self.assertIn(28.0, approved["cut_timestamps"])
+                self.assertEqual(Path(approved["audio_path"]).read_bytes(), b"test music")
+                self.assertEqual(len(direct.call_args.args[0]["slots"]), 6)
+                with self.assertRaisesRegex(RuntimeError, "Director unavailable"):
+                    run_workflow({"run_dir": run_dir})
+                analyze.assert_called_once()
+                render.assert_not_called()
+
+    def test_automatic_music_filter_skips_tutorials_before_details_and_download(self):
+        tutorial = {
+            "id": "rX6Tne6jZao", "duration": 64,
+            "title": "6 BƯỚC CÁCH LÀM VIDEO CHẠY CHỮ THEO NHẠC TRÊN TIK TOK CỰC NHANH",
+        }
+        song = {"id": "RNYT6oY85RY", "title": "Nhạc Cháy TikTok mới nhất #cover", "duration": 45}
+        for info in (
+            tutorial,
+            {**song, "title": "How to Sync Lyrics to Music in CapCut"},
+            {**song, "tags": ["Nhạc", "#CapCutTutorial"]},
+        ):
+            with self.subTest(info=info):
+                self.assertIn("tutorial", trend_hunter._automatic_download_filter(info) or "")
+        self.assertIsNone(trend_hunter._automatic_download_filter(song))
+        self.assertIsNone(trend_hunter._short_video_filter(tutorial))
+
+        with patch.object(trend_hunter, "YoutubeDL") as youtube_dl:
+            extract = youtube_dl.return_value.__enter__.return_value.extract_info
+            extract.side_effect = [{"entries": [tutorial, song]}, song]
+            tracks = trend_hunter._search_tracks("nhạc trend", 2, set(), "ffmpeg")
+        self.assertEqual([track.video_id for track in tracks], [song["id"]])
+        self.assertEqual(extract.call_count, 2)
+        self.assertEqual(extract.call_args.args, (trend_hunter._video_url(song["id"]),))
+
+    def test_automatic_music_filter_skips_compilations_and_keeps_mashups(self):
+        compilation = {
+            "id": "vZ5KYvEfGqQ", "duration": 233,
+            "title": "🔥 TikTok Tháng 8/2026 | Tổng Hợp Top Trend Nhảy TikTok Hot & Thịnh Hành Nhất ❗️",
+        }
+        self.assertIn("compilation", trend_hunter._automatic_download_filter(compilation) or "")
+        self.assertIsNone(trend_hunter._short_video_filter(compilation))
+        track_info = {"title": "Nhạc CapCut 30s remix", "duration": 30}
+        description = "Tracklist\n00:00 Bài A\n00:15 Bài B"
+        chapters = [{"title": "Track 1 — Bài A"}, {"title": "Track 2 — Bài B"}]
+        for details in ({"description": description}, {"chapters": chapters}):
+            self.assertIsNotNone(trend_hunter._automatic_download_filter({**track_info, **details}))
+        self.assertIsNone(trend_hunter._automatic_download_filter({
+            **track_info, "title": "Bài A x Bài B | Mash-up",
+            "description": description, "chapters": chapters,
+        }))
+        self.assertIsNone(trend_hunter._automatic_download_filter({
+            **track_info, "description": "00:00 Intro\n00:15 Điệp khúc",
+            "chapters": [{"title": "Intro"}, {"title": "Chorus"}],
+        }))
+
+    def test_director_loads_examples_and_requires_complete_seo(self):
+        slot = BeatSlot(index=1, start_time=0.0, end_time=2.0, duration=2.0)
+        blueprint = TemplateBlueprint(
+            theme="Phố sau mưa", archetype="hook_only", capcut_ai_effect_tip="Cắt ở nhịp đầu.",
+            seo_titles=SEO_TITLES, seo_hashtags=SEO_TAGS, scenes=[SceneBlueprint(
+                slot_index=1, description="Góc phố", text_hook_vi="Đi ăn không?",
+                capcut_effect="None", capcut_transition="None", visual_prompt="A rainy street.",
+            )],
+        )
+        client = Mock()
+        invoke = client.with_structured_output.return_value.invoke
+        invoke.return_value = blueprint
+        state: AgentState = {"theme": blueprint.theme, "slots": [slot], "forced_archetype": "hook_only"}
+        benchmark = capcut_learner.TemplateBenchmark(
+            template_id="1234567890123456", url="https://www.capcut.com/template-detail/1234567890123456",
+            title="Mẫu thử", query="photo dump", duration_seconds=12.0, slot_count=5, usage_count=123,
+        )
+        with (
+            patch.object(llm, "build_9router_client", return_value=client),
+            patch.dict("os.environ", {"OPENAI_FALLBACK_MODELS": ""}),
+            patch.object(director_agent, "load_benchmark_library",
+                         return_value=capcut_learner.BenchmarkLibrary(templates=[benchmark])),
+        ):
+            result = director_agent.director_agent_node(state)
+            brief = json.loads(invoke.call_args.args[0][1][1])
+            self.assertEqual(brief["winning_template_examples"][0]["archetype"], "hook_only")
+            self.assertEqual(brief["Real Viral CapCut Benchmarks"][0]["slot_count"], 5)
+            self.assertTrue(result["directed_effects"])
+            self.assertEqual(result["blueprint"].seo_titles, SEO_TITLES)
+            invoke.return_value = blueprint.model_copy(update={"seo_hashtags": []})
+            with self.assertRaisesRegex(ValueError, "three SEO titles and five SEO hashtags"):
+                director_agent.director_agent_node(state)
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / "winning_templates.json"
+            with patch.object(director_agent, "WINNING_TEMPLATES_PATH", path):
+                self.assertEqual(director_agent._load_winning_examples(""), [])
+                path.write_text("[]", encoding="utf-8")
+                self.assertEqual(director_agent._load_winning_examples(""), [])
+                path.write_text("{", encoding="utf-8")
+                with self.assertLogs(director_agent.logger, level="WARNING"):
+                    self.assertEqual(director_agent._load_winning_examples(""), [])
+
+    def test_caption_reserves_space_for_seo_and_accepts_legacy_blueprints(self):
+        legacy = TemplateBlueprint(theme="Sài Gòn", scenes=[SceneBlueprint(
+            slot_index=1, description="Góc phố", text_hook_vi="",
+            capcut_effect="None", capcut_transition="None", visual_prompt="A rainy street.",
+        )])
+        self.assertEqual(TemplateBlueprint.model_validate_json(legacy.model_dump_json()).seo_titles, [])
+        caption = packager._summary({"blueprint": legacy}, 1)
+        self.assertNotIn("Hashtag gợi ý", caption)
+        base = legacy.model_dump()
+        with self.assertRaises(ValidationError):
+            TemplateBlueprint.model_validate({**base, "seo_hashtags": ["#Mẫu CapCut"] * 5})
+        with self.assertRaises(ValidationError):
+            TemplateBlueprint.model_validate({**base, "seo_titles": SEO_TITLES[:2]})
+        with self.assertRaises(ValidationError):
+            TemplateBlueprint.model_validate({**base, "seo_titles": ["Cà phê", "Ca\u0300 phê", "Đi ăn"]})
+        seo_titles = [f"{i}{'🎬' * 79}" for i in range(3)]
+        seo_tags = [f"#{i}{'𐐀' * 30}" for i in range(5)]
+        blueprint = TemplateBlueprint.model_validate({
+            **base, "theme": "☕" * 1000, "capcut_ai_effect_tip": "🎬" * 1000,
+            "seo_titles": seo_titles, "seo_hashtags": seo_tags,
+        })
+        caption = packager._summary({"blueprint": blueprint, "trend_source": "📷" * 1000}, 8)
+        self.assertLessEqual(len(caption.encode("utf-16-le")) // 2, packager.TELEGRAM_CAPTION_LIMIT)
+        self.assertTrue(all(title in caption for title in seo_titles))
+        self.assertIn(" ".join(seo_tags), caption)
+
+
+class CapCutBenchmarkTests(unittest.TestCase):
+    def test_public_metadata_and_weekly_fallback(self):
+        template_id = "1234567890123456"
+        entry = capcut_learner._benchmark(
+            {"title": "Mẫu 5 ảnh", "useCount": "12300", "templateDuration": "14516"},
+            {"templateId": template_id, "segmentAmount": 5}, template_id,
+            f"https://www.capcut.com/vi-vn/template-detail/{template_id}", "photo dump",
+        )
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.duration_seconds, 14.516)
+        self.assertEqual(entry.usage_count, 12300)
+        self.assertIsNone(entry.audio_track_name)
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / "capcut_benchmarks.json"
+            with (
+                patch.object(capcut_learner, "BENCHMARKS_PATH", path),
+                patch.object(capcut_learner, "collect_capcut_benchmarks", side_effect=([entry], [])) as collect,
+            ):
+                self.assertEqual(capcut_learner.refresh_capcut_benchmarks(date(2026, 12, 13)), 1)
+                self.assertIsNone(capcut_learner.refresh_capcut_benchmarks(date(2026, 12, 19)))
+                collect.assert_called_once()
+                with self.assertLogs(capcut_learner.logger, level="WARNING"):
+                    self.assertEqual(capcut_learner.refresh_capcut_benchmarks(date(2026, 12, 19), force=True), 0)
+                cache = capcut_learner.load_benchmark_library()
+                self.assertEqual(cache.templates, [entry])
+                self.assertEqual(cache.refreshed_on, date(2026, 12, 13))
+                self.assertEqual(cache.last_attempt_on, date(2026, 12, 19))
+
+    def test_partial_public_entry_keeps_edit_cues(self):
+        template_id = "1234567890123456"
+        entry = capcut_learner._benchmark(
+            {"title": "Velocity flash", "kepInfos": [{"keyword": "camera shake"}]},
+            {"templateId": template_id}, template_id,
+            f"https://www.capcut.com/template-detail/{template_id}", "beat sync",
+        )
+        self.assertIsNotNone(entry)
+        self.assertIsNone(entry.duration_seconds)
+        self.assertIsNone(entry.slot_count)
+        self.assertEqual(entry.edit_cues(), ["beat_pump", "snap_pan", "flash"])
+
+
+class RouterFallbackTests(unittest.TestCase):
+    def test_unavailable_primary_uses_the_configured_fallback(self):
+        response = Response(503, request=Request("POST", "http://localhost/v1"))
+        op = Mock(side_effect=[APIStatusError("offline", response=response, body=None), "ready"])
+        with (
+            patch.dict("os.environ", {"OPENAI_MODEL_NAME": "primary", "OPENAI_FALLBACK_MODELS": "primary, alternate"}),
+            patch.object(llm, "build_9router_client", side_effect=["primary client", "alternate client"]) as clients,
+            self.assertLogs(llm.logger, level="INFO"),
+        ):
+            self.assertEqual(llm.run_9router_request("trend brief", op), "ready")
+        self.assertEqual([call.kwargs["model"] for call in clients.call_args_list], ["primary", "alternate"])
+        self.assertEqual([call.args for call in op.call_args_list], [("primary client", False), ("alternate client", True)])
+
+    def test_fallback_blueprint_keeps_absolute_slots_and_the_selected_style(self):
+        scene = SceneBlueprint(slot_index=1, description="Ảnh phố", visual_prompt="Light on a quiet street",
+                               text_hook_vi="", capcut_transition="hard_cut", capcut_effect="none")
+        scenes = [scene.model_copy(update={"slot_index": i}) for i in range(1, 8)]
+        seed = TemplateBlueprint(theme="Phố", archetype="ai_transformation", capcut_ai_effect_tip="Cắt theo nhịp.",
+                                 seo_titles=SEO_TITLES, seo_hashtags=SEO_TAGS, scenes=scenes[:4])
+        brief = {"theme": "Phố", "forced_archetype": "", "slots": [{"index": i} for i in range(1, 8)]}
+        responses = [seed, director_agent.SceneBatch(scenes=scenes[4:])]
+        with patch.object(director_agent, "invoke_structured", side_effect=responses) as generate:
+            result = director_agent._request_blueprint(Mock(), True, "style guidance", brief)
+        self.assertEqual([scene.slot_index for scene in result.scenes], list(range(1, 8)))
+        self.assertEqual(result.archetype, seed.archetype)
+        second_message = json.loads(generate.call_args.args[2][1][1])
+        self.assertEqual(second_message["forced_archetype"], seed.archetype)
+        self.assertEqual(second_message["total_slot_count"], 7)
+
+
+class GeminiBackgroundTests(unittest.TestCase):
+    def test_router_gemini_precedes_pollinations_and_disables_direct_gemini(self):
+        scene = SceneBlueprint(slot_index=1, description="Night market", visual_prompt="Night market", text_hook_vi="",
+                               capcut_transition="hard_cut", capcut_effect="none")
+        limited = Response(429, request=Request("POST", "http://localhost/v1/images/generations"))
+        error = APIStatusError("limited", response=limited, body=None)
+        routed_model = "gemini/gemini-3.1-flash-image-preview"
+        with (
+            Image.new("RGB", (1080, 1920)) as image,
+            patch.object(asset_builder, "_generate_background", side_effect=[error, error]) as router,
+            patch.object(asset_builder, "_generate_pollinations_background", return_value=image) as pollinations,
+            patch.object(asset_builder, "IMAGE_PAUSE_SECONDS", 0),
+            self.assertLogs(asset_builder.logger),
+        ):
+            direct = Mock()
+            self.assertIs(asset_builder._fetch_background(
+                scene, Mock(), "cx/gpt-image-2.5", "pollinations-key", look="Photo dump", reference=None,
+                validate=Mock(), gemini=direct, gemini_router_model=routed_model,
+            ), image)
+            self.assertEqual([call.args[1] for call in router.call_args_list], ["cx/gpt-image-2.5", routed_model])
+            direct.assert_not_called()
+            pollinations.assert_called_once()
+
+    def test_gemini_returns_vertical_image_and_carries_jpeg_reference(self):
+        with TemporaryDirectory() as temp, BytesIO() as image_data, Image.new("RGB", (18, 32)) as source:
+            source.save(image_data, format="JPEG")
+            reference = Path(temp) / "reference.jpg"
+            reference.write_bytes(image_data.getvalue())
+            image = {"mimeType": "image/jpeg", "data": b64encode(image_data.getvalue()).decode("ascii")}
+            with patch.object(asset_builder.requests, "post") as post:
+                response = post.return_value.__enter__.return_value
+                response.json.return_value = {"candidates": [{"content": {"parts": [
+                    {"thought": True, "inlineData": {"mimeType": "image/png", "data": "skip"}}, {"inlineData": image},
+                ]}}]}
+                with asset_builder._generate_gemini_background(
+                    "Night market", reference, api_key="test-key", model="gemini-3.1-flash-image",
+                ) as rendered:
+                    self.assertEqual(rendered.size, (1080, 1920))
+                payload = post.call_args.kwargs["json"]
+                self.assertEqual(payload["generationConfig"]["imageConfig"]["aspectRatio"], "9:16")
+                self.assertEqual(b64decode(payload["contents"][0]["parts"][1]["inlineData"]["data"]), reference.read_bytes())
+
+    def test_rate_limited_9router_switches_to_gemini_before_pollinations(self):
+        scene = SceneBlueprint(slot_index=1, description="Night market", visual_prompt="Night market", text_hook_vi="",
+                               capcut_transition="hard_cut", capcut_effect="none")
+        limited = Response(429, request=Request("POST", "http://localhost/v1/images/generations"))
+        validate = Mock()
+        with (
+            Image.new("RGB", (1080, 1920)) as image,
+            patch.object(asset_builder, "_generate_background", side_effect=APIStatusError("limited", response=limited, body=None)),
+            patch.object(asset_builder, "_generate_pollinations_background") as pollinations,
+            patch.object(asset_builder, "IMAGE_PAUSE_SECONDS", 0),
+            self.assertLogs(asset_builder.logger, level="INFO"),
+        ):
+            gemini = Mock(return_value=image)
+            self.assertIs(asset_builder._fetch_background(scene, Mock(), "router-model", "test-key", look="Photo dump",
+                                                          reference=None, validate=validate, gemini=gemini), image)
+            gemini.assert_called_once()
+            validate.assert_called_once_with(image)
+            pollinations.assert_not_called()
+
+
+class QualityPipelineTests(unittest.TestCase):
+    def test_lyrics_align_to_audio_excerpt_and_stay_editable_across_cuts(self):
+        lrc = "[offset:100]\n[00:09.60]Đèn phố lên\n[00:10.60]Mình đi qua hiên\n[00:12.10]\n".encode()
+        cues = parse_lyrics("song.lrc", lrc)
+        aligned = align_lyrics(cues, 10.0, 12.0, 30, 60)
+        self.assertEqual([(c.start_frame, c.end_frame) for c in aligned], [(0, 15), (15, 60)])
+        original = parse_lyrics("song.srt", b"1\n00:00:09,500 --> 00:00:10,500\nFirst line\n")
+        self.assertEqual((original[0].start_ms, original[0].end_ms), (9500, 10500))
+        slots = [
+            BeatSlot(index=1, start_time=10.0, end_time=11.0, duration=1.0),
+            BeatSlot(index=2, start_time=11.0, end_time=12.0, duration=1.0),
+        ]
+        blueprint = TemplateBlueprint(theme="Phố", archetype="lyric_vibe", scenes=[
+            SceneBlueprint(slot_index=s.index, description="View", text_hook_vi="", visual_prompt="City",
+                           capcut_transition="auto", capcut_effect="auto") for s in slots
+        ])
+        timeline = build_timeline(slots, blueprint, "audio.wav", {"lyric_cues": cues})
+        self.assertEqual(timeline.lyrics, aligned)
+        with TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            srt = folder / "lyrics.srt"
+            write_lyrics_srt(srt, timeline.lyrics, timeline.fps)
+            self.assertIn("00:00:00,500 --> 00:00:02,000", srt.read_text(encoding="utf-8"))
+            audio = folder / timeline.audio
+            sf.write(audio, np.zeros(16000), 8000)
+            for slot in timeline.slots:
+                with Image.new("RGB", (90, 160), "black") as image:
+                    image.save(folder / slot.image)
+            preview = folder / "preview.mp4"
+            render_preview(preview, timeline, folder)
+            from moviepy import VideoFileClip
+
+            with VideoFileClip(str(preview)) as video:
+                self.assertGreater(video.get_frame(0.75).max(), 150)
+            if find_spec("pycapcut") is not None:
+                from src.tools.capcut_draft import export_draft
+
+                draft = export_draft(timeline, folder / "drafts", "lyrics", audio)
+                project = json.loads((draft / "draft_content.json").read_text(encoding="utf-8"))
+                track = next(track for track in project["tracks"] if track["name"] == "Lời bài hát")
+                self.assertEqual(
+                    [(c["target_timerange"]["start"], c["target_timerange"]["duration"]) for c in track["segments"]],
+                    [(0, 500_000), (500_000, 1_500_000)],
+                )
+
+    def test_music_excerpts_avoid_repeated_gaps_and_keep_trim_timing(self):
+        rate = 8000
+        samples = np.full((rate * 40, 2), 0.16, dtype=np.float32)
+        samples[:rate * 15] = 0.28
+        for start in (4, 9, 15):
+            samples[rate * start:rate * start + rate // 2] = 0.001
+        first, last = select_excerpt(samples, rate)
+        self.assertEqual((first, last), (rate * 15 + rate // 2, rate * 39 + rate // 2))
+        with TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            wav = folder / "source.wav"
+            sf.write(wav, samples[:rate * 12], rate)
+            self.assertTrue(has_disruptive_audio_gaps(wav))
+            sf.write(wav, samples, rate)
+            self.assertFalse(has_disruptive_audio_gaps(wav))
+            trimmed = asset_builder._prepare_audio(wav, folder, 16.0, 28.0)
+            actual, actual_rate = sf.read(trimmed, always_2d=True)
+            self.assertEqual(actual_rate, rate)
+            self.assertEqual(actual.shape, (rate * 12, 2))
+            np.testing.assert_array_equal(actual[[0, -1]], 0)
+            np.testing.assert_allclose(actual[rate * 4], 0.16, atol=1e-4)
+
+    def test_single_photo_ai_handoff_uses_two_scenes_and_keeps_both_images_in_compact_zip(self):
+        original = [BeatSlot(index=1, start_time=30.0, end_time=54.0, duration=24.0)]
+        slots = single_photo_slots(original, 40.0)
+        self.assertEqual([(slot.start_time, slot.end_time) for slot in slots], [(36.0, 40.0), (40.0, 51.0)])
+        self.assertEqual(single_photo_slots(original, None)[0].end_time, 37.5)
+        blueprint = TemplateBlueprint(theme="Cyberpunk", archetype="ai_transformation", scenes=[
+            SceneBlueprint(slot_index=slot.index, description="Portrait", text_hook_vi="",
+                           visual_prompt="A teal flight suit", capcut_transition="auto", capcut_effect="auto")
+            for slot in slots
+        ])
+        state: AgentState = {"template_kind": "capcut_ai", "main_drop_timestamp": 40.0, "directed_effects": True}
+        timeline = build_timeline(slots, blueprint, "audio.wav", state)
+        self.assertEqual(timeline.slots[1].transition, "roll_reveal")
+        with TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "clean_bg").mkdir()
+            guide = folder / "timeline_guide.md"
+            asset_builder._write_guide(guide, timeline, blueprint)
+            self.assertIn("Xoay hé lộ", guide.read_text(encoding="utf-8"))
+            files = [folder / AI_HANDOFF_NAME]
+            write_ai_handoff(files[0], timeline, blueprint)
+            for name in (timeline.slots[0].clean_background, timeline.slots[1].clean_background):
+                files.append(folder / name)
+                files[-1].write_bytes(b"test images")
+            files.append(folder / timeline.audio)
+            files[-1].write_bytes(b"test audio")
+            archive_path = packager._create_compact_archive(folder / "test.zip", files, folder)
+            with ZipFile(archive_path) as archive:
+                handoff = CapCutAIHandoff.model_validate_json(archive.read(AI_HANDOFF_NAME))
+                self.assertEqual(handoff.replaceable_photo_count, 1)
+                self.assertEqual((handoff.after_start_frame, handoff.after_end_frame), (120, 450))
+                for name in (handoff.sample_photo, handoff.demo_after_image, handoff.audio):
+                    self.assertIn(name, archive.namelist())
+
+    @unittest.skipUnless(find_spec("cv2"), "CapCut Desktop optional dependency")
+    def test_desktop_requires_one_unique_project_cover(self):
+        colors = np.random.default_rng(970).integers(0, 256, (52, 30, 3), dtype=np.uint8)
+        with Image.fromarray(colors) as noise, noise.resize((270, 480), Image.Resampling.BICUBIC) as cover:
+            with cover.resize((142, 252), Image.Resampling.LANCZOS) as thumbnail, Image.new("RGB", (860, 600)) as screen:
+                # The project library displays a landscape crop of the portrait cover.
+                with thumbnail.crop((0, 78, 142, 174)) as card:
+                    screen.paste(card, (93, 220))
+                    match = find_project_cover(screen, cover)
+                    self.assertIsNotNone(match)
+                    self.assertLess(abs(match[0] - 164), 6)
+                    self.assertLess(abs(match[1] - 268), 6)
+                    screen.paste(card, (420, 220))
+                    self.assertIsNone(find_project_cover(screen, cover))
+
+    def test_failed_telegram_delivery_does_not_open_desktop(self):
+        import main
+
+        with (
+            patch("src.graph.workflow.run_workflow", side_effect=RuntimeError("Still pending")),
+            patch.object(main, "_open_delivery_draft") as open_desktop,
+            self.assertLogs(main.logger, level="ERROR"),
+        ):
+            self.assertEqual(main._run_once({"open_capcut_after_delivery": True}), 1)
+        open_desktop.assert_not_called()
+
+    def test_velocity_pacing_keeps_hook_and_outro_around_rapid_beats(self):
+        rate, hop = 1000, 10
+        anchors = np.arange(20, 2300, 60)
+        onset = np.zeros(2400)
+        onset[anchors] = 0.55
+        onset[200] = 1.0
+        bass = np.zeros_like(onset)
+        bass[200] = 1.0
+        cuts, drop = _select_clip_cuts(onset, bass, anchors, [2000], rate, hop, 24000)
+        self.assertEqual(drop, 2000)
+        self.assertEqual(cuts[0], 2000)
+        self.assertTrue(1200 <= 24000 - cuts[-1] <= 1800)
+        self.assertTrue(12 <= len(cuts) <= 18)
+        intervals = np.diff([0, *cuts, 24000])
+        self.assertTrue(all(intervals >= 450))
+        self.assertGreaterEqual(sum(450 <= gap <= 850 for gap in intervals[1:-1]), 6)
+
+    def test_post_drop_effects_render_on_expected_frames(self):
+        boundaries = [0.0, 2.0, 2.6, 3.2, 3.8, 5.2]
+        slots = [BeatSlot(index=i, start_time=start, end_time=end, duration=end - start)
+                 for i, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1)]
+        blueprint = TemplateBlueprint(theme="Nhịp đêm", archetype="pure_beat_sync", scenes=[
+            SceneBlueprint(slot_index=slot.index, description="Cảnh phố", visual_prompt="City",
+                           text_hook_vi="", capcut_transition="Dissolve", capcut_effect="None")
+            for slot in slots
+        ])
+        timeline = build_timeline(slots, blueprint, "audio.wav", {"main_drop_timestamp": 2.0})
+        self.assertEqual([slot.motion for slot in timeline.slots],
+                         ["none", "beat_pump", "beat_pump", "beat_pump", "none"])
+        self.assertEqual([slot.transition for slot in timeline.slots],
+                         ["hard_cut", "flash", "hard_cut", "flash", "hard_cut"])
+        self.assertEqual(timeline.slots[1].transition_frames, 3)
+        self.assertAlmostEqual(_zoom_factor("beat_pump", 0.0, 0.6), 1.22)
+        self.assertAlmostEqual(_zoom_factor("beat_pump", 0.25, 0.6), 1.02)
+        self.assertLess(_zoom_factor("beat_pump", 0.1, 0.6), 1.08)
+        with TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            for slot in timeline.slots:
+                with Image.new("RGB", (120, 212), (35, 35, 35)) as image:
+                    image.save(directory / slot.image)
+            sf.write(directory / timeline.audio, np.zeros(5200 * 8), 8000)
+            preview = directory / "preview.mp4"
+            render_preview(preview, timeline, directory)
+            arg = [get_ffmpeg_exe(), "-v", "error", "-i", str(preview)]
+            gray = subprocess.run(
+                [*arg, "-an", "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "-"],
+                capture_output=True, check=True,
+            ).stdout
+            subprocess.run([*arg, "-map", "0:a:0", "-f", "null", "-"], capture_output=True, check=True)
+        self.assertEqual(len(gray), timeline.slots[-1].end_frame)
+        self.assertGreater(gray[60], 200)
+        self.assertGreater(gray[61], gray[62])
+        self.assertGreater(gray[62], gray[63] + 15)
+        self.assertLess(gray[78], 55)
+        self.assertGreater(gray[96], 200)
+        self.assertLess(gray[114], 55)
+
+    def test_twelve_second_source_keeps_all_samples(self):
+        rate = 8000
+        samples = np.zeros((12 * rate, 2), dtype=np.float32)
+        self.assertEqual(select_excerpt(samples, rate), (0, 12 * rate))
+
+    def test_directed_effects_keep_edit_boundaries_and_space_flashes(self):
+        transitions = ("flash", "flash", "whip_left", "flash", "zoom_match", "dip_to_black", "whip_right")
+        slots = [BeatSlot(index=i + 1, start_time=i * 0.5, end_time=(i + 1) * 0.5, duration=0.5)
+                 for i in range(len(transitions))]
+        blueprint = TemplateBlueprint(theme="Cắt theo nhịp", archetype="ai_video_motion", scenes=[
+            SceneBlueprint(slot_index=slot.index, description="Phố", visual_prompt="City", text_hook_vi="",
+                           capcut_transition=transition, capcut_effect="tilt_pulse")
+            for slot, transition in zip(slots, transitions, strict=True)
+        ])
+        plan = build_timeline(slots, blueprint, "audio.wav", {
+            "directed_effects": True, "main_drop_timestamp": 0.5, "beat_drop_timestamps": [1.5],
+        })
+        self.assertEqual([slot.start_frame for slot in plan.slots], list(range(0, 105, 15)))
+        self.assertEqual([slot.transition for slot in plan.slots], [
+            "hard_cut", "flash", "whip_left", "flash", "zoom_match", "dip_to_black", "hard_cut",
+        ])
+        self.assertEqual([slot.motion for slot in plan.slots], ["none", *(["tilt_pulse"] * 5), "none"])
+        plan = build_timeline(slots, blueprint, "audio.wav", {
+            "directed_effects": True, "main_drop_timestamp": 0.5, "beat_drop_timestamps": [1.0],
+        })
+        self.assertEqual(plan.slots[3].transition, "hard_cut")
+
+    def test_new_effects_render_and_export_with_layered_keyframes(self):
+        edits = (("hard_cut", "none"), ("roll_reveal", "snap_pan"),
+                 ("push_up", "lift"), ("pull_match", "pull_back"), ("hard_cut", "none"))
+        slots = [BeatSlot(index=i + 1, start_time=i * 0.5, end_time=(i + 1) * 0.5, duration=0.5)
+                 for i in range(len(edits))]
+        blueprint = TemplateBlueprint(theme="Cắt theo nhịp", archetype="ai_video_motion", scenes=[
+            SceneBlueprint(slot_index=slot.index, description="Phố", visual_prompt="City", text_hook_vi="",
+                           capcut_transition=transition, capcut_effect=motion)
+            for slot, (transition, motion) in zip(slots, edits, strict=True)
+        ])
+        state: AgentState = {"directed_effects": True, "main_drop_timestamp": 0.5, "strong_beat_timestamps": [1.0]}
+        plan = build_timeline(slots, blueprint, "audio.wav", state)
+        self.assertEqual([(slot.transition, slot.motion) for slot in plan.slots], list(edits))
+        quiet = build_timeline(slots, blueprint.model_copy(update={"archetype": "lyric_vibe"}), "audio.wav", state)
+        self.assertTrue(all(slot.transition not in {"roll_reveal", "push_up"} and slot.motion != "snap_pan"
+                            for slot in quiet.slots))
+        with TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            audio = folder / plan.audio
+            sf.write(audio, np.zeros(8000 * 5 // 2), 8000)
+            (folder / "clean_bg").mkdir()
+            images = {}
+            for slot in plan.slots:
+                image_path = folder / slot.clean_background
+                with Image.new("RGB", (90, 160), (20 * slot.index, 120, 60)) as image:
+                    image.save(image_path)
+                    image.save(folder / slot.image)
+                images[slot.index] = image_path
+            preview = folder / "preview.mp4"
+            render_preview(preview, plan, folder)
+            self.assertGreater(preview.stat().st_size, 0)
+            xml = folder / "timeline.fcpxml"
+            write_fcpxml(xml, plan)
+            tree = ElementTree.parse(xml)
+            self.assertEqual([marker.get("value") for marker in tree.findall(".//marker")],
+                             ["roll reveal", "push up", "pull match"])
+            self.assertEqual(len(tree.findall(".//param[@name='position']")), 2)
+            if find_spec("pycapcut") is not None:
+                from src.tools.capcut_draft import export_draft
+
+                draft = export_draft(plan, folder / "drafts", "effects", audio, images)
+                content = (draft / "draft_content.json").read_text(encoding="utf-8-sig")
+                self.assertIn("KFTypePositionX", content)
+                self.assertIn("KFTypePositionY", content)
+                self.assertIn("KFTypeRotation", content)
+                project = json.loads(content)
+                self.assertEqual({track["type"] for track in project["tracks"]}, {"audio", "video"})
+                self.assertFalse(project["materials"].get("effects"))
+                self.assertFalse(project["materials"].get("transitions"))
+
+    def test_loudest_24_seconds_of_four_minute_mp3(self):
+        rate = 16000
+        rng = np.random.default_rng(741)
+        with TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            wav, mp3 = directory / "source.wav", directory / "source.mp3"
+            samples = rng.normal(0, 0.01, rate * 240).astype("float32")
+            samples[rate * 156:rate * 180] *= 12
+            sf.write(wav, samples, rate)
+            subprocess.run([get_ffmpeg_exe(), "-loglevel", "error", "-i", str(wav), str(mp3)], check=True)
+            result = beat_analyzer_node({"audio_path": mp3})
+            slots = result["slots"]
+            self.assertAlmostEqual(slots[0].start_time, 156, delta=0.25)
+            self.assertAlmostEqual(slots[-1].end_time - slots[0].start_time, 24, places=3)
+            self.assertTrue(all(slot.duration >= 0.45 for slot in slots))
+            self.assertTrue(1.8 <= slots[0].duration <= 2.5)
+            self.assertTrue(1.2 <= slots[-1].duration <= 1.8)
+            excerpt = asset_builder._prepare_audio(mp3, directory, slots[0].start_time, slots[-1].end_time)
+            self.assertEqual(sf.info(excerpt).duration, 24)
+            scaled = directory / "scaled.wav"
+            excerpt_samples, excerpt_rate = sf.read(excerpt)
+            sf.write(scaled, excerpt_samples * 0.6, excerpt_rate)
+            fingerprint = fingerprint_excerpt(excerpt)
+            self.assertTrue(excerpts_match(fingerprint, fingerprint_excerpt(scaled)))
+            shifted = directory / "shifted.wav"
+            samples_to_shift = round(excerpt_rate * 0.14)
+            sf.write(shifted, np.pad(excerpt_samples[:-samples_to_shift], (samples_to_shift, 0)), excerpt_rate)
+            self.assertTrue(excerpts_match(fingerprint, fingerprint_excerpt(shifted)))
+            unrelated = directory / "unrelated.wav"
+            sf.write(unrelated, rng.normal(0, 0.06, rate * 24), rate)
+            self.assertFalse(excerpts_match(fingerprint, fingerprint_excerpt(unrelated)))
+
+    def test_freshness_can_outweigh_cumulative_views(self):
+        now = datetime(2026, 12, 13, tzinfo=UTC)
+        track = TrendTrack(video_id="aaaaaaaaaaa", title="Nhạc CapCut remix", duration=180.0, view_count=4000,
+                           upload_date="20261210")
+        older = track.model_copy(update={"upload_date": "20250110", "view_count": 20000})
+        self.assertGreater(_trend_score(track, topic="nhạc capcut remix", now=now),
+                           _trend_score(older, topic="nhạc capcut remix", now=now))
+
+    def test_upbeat_search_and_score_yield_to_explicit_lyric_style(self):
+        now = datetime(2026, 12, 13, tzinfo=UTC)
+        ballad = TrendTrack(video_id="aaaaaaaaaaa", title="Mẫu ảnh CapCut ballad tâm trạng", duration=30.0,
+                            view_count=4000, upload_date="20261210")
+        remix = ballad.model_copy(update={"title": "Mẫu ảnh CapCut speed up"})
+        self.assertGreater(_trend_score(remix, topic="CapCut", now=now),
+                           _trend_score(ballad, topic="CapCut", now=now))
+        self.assertGreater(_trend_score(ballad, topic="CapCut", now=now, archetype="lyric_vibe"),
+                           _trend_score(remix, topic="CapCut", now=now, archetype="lyric_vibe"))
+        for style, first_topic in (("", trend_hunter.UPBEAT_TOPICS[0]), ("lyric_vibe", trend_hunter.LYRIC_TOPICS[0])):
+            with (
+                patch.object(trend_hunter, "_audio_history", return_value={}),
+                patch.object(trend_hunter, "_search_tracks", side_effect=RuntimeError("mock request")) as search,
+                self.assertRaisesRegex(RuntimeError, "mock request"),
+            ):
+                trend_hunter._find_youtube_trend(set(), "ffmpeg", [], style)
+            self.assertEqual(search.call_args.args[0], first_topic)
+
+    def test_daily_reuses_failed_checkpoint_and_skips_after_success(self):
+        import main
+
+        directories: list[Path] = []
+
+        def run(state):
+            directory = state["run_dir"]
+            directories.append(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "state.json").write_text("{}", encoding="utf-8")
+            return 1 if len(directories) == 1 else 0
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            with (
+                patch.object(main, "LAST_RUN_PATH", root / "data" / "last_run.json"),
+                patch.object(main, "RUNS_PATH", root / "output" / ".runs"),
+                patch.object(main, "_check_9router", return_value=True) as health,
+                patch.object(main, "_refresh_benchmarks", return_value=0) as learn,
+                patch.object(main, "_run_once", side_effect=run),
+                patch.object(main.time, "sleep"),
+                patch.dict("os.environ", {"CAPCUT_TIMEZONE": "Asia/Bangkok"}),
+            ):
+                self.assertEqual(main._run_daily(), 1)
+                self.assertEqual(main._run_daily(), 0)
+                self.assertEqual(main._run_daily(), 0)
+                health.assert_called_once()
+                self.assertEqual(learn.call_count, 2)
+        self.assertEqual(len(directories), 2)
+        self.assertEqual(directories[0], directories[1])
+
+    def test_resume_only_missing_slots_then_retry_existing_zip(self):
+        source = Path(__file__).resolve().parent / "input" / "sample.mp3"
+        state: AgentState = {"audio_path": source, "theme": "Mưa đêm", "open_capcut_after_delivery": True}
+        state.update(beat_analyzer_node(state))
+        self.assertEqual(state["slots"][0].start_time, 0)
+        self.assertAlmostEqual(state["slots"][-1].end_time, sf.info(source).duration)
+        # Keep the real 1080p encode short while exercising multiple transitions.
+        slots = state["slots"][:3]
+        state["slots"] = slots
+        state.pop("main_drop_timestamp", None)
+        blueprint = TemplateBlueprint(theme=state["theme"], archetype="hook_only",
+                                      seo_titles=SEO_TITLES, seo_hashtags=SEO_TAGS, scenes=[
+            SceneBlueprint(
+                slot_index=slot.index, description="Căn phòng về đêm", visual_prompt="A candid photo",
+                text_hook_vi="Trốn mưa mà gặp deadline" if i == 0 else "",
+                capcut_transition="Hard Cut" if i == 0 else "Dissolve", capcut_effect="Film Grain",
+            )
+            for i, slot in enumerate(slots)
+        ])
+        calls: list[int] = []
+        fail_generation = True
+
+        def fetch(scene, *args, validate, **kwargs):
+            calls.append(scene.slot_index)
+            if scene.slot_index == 2 and fail_generation:
+                raise RuntimeError("image provider interrupted")
+            rng = np.random.default_rng(scene.slot_index)
+            tile = rng.integers(15, 225, (32, 20, 3), dtype=np.uint8)
+            small = Image.fromarray(tile)
+            result = small.resize((1080, 1920), Image.Resampling.BICUBIC)
+            with result.copy() as candidate:
+                validate(candidate)
+            return result
+
+        uploaded: list[Path] = []
+
+        def upload(archive_path, caption):
+            uploaded.append(archive_path)
+            self.assertTrue(all(title in caption for title in SEO_TITLES))
+            self.assertIn(" ".join(SEO_TAGS), caption)
+            with ZipFile(archive_path) as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertIn("preview_video.mp4", archive.namelist())
+                manifest = json.loads(archive.read("timeline.json"))
+                self.assertEqual(manifest["fps"], 30)
+                self.assertEqual(manifest["seo_titles"], SEO_TITLES)
+                self.assertEqual(manifest["seo_hashtags"], SEO_TAGS)
+                self.assertEqual(manifest["slots"][1]["transition"], "dissolve")
+                self.assertTrue(all(slot["image"] in archive.namelist() for slot in manifest["slots"]))
+                xml = ElementTree.fromstring(archive.read("timeline.fcpxml"))
+                media_refs = [media.attrib["src"].removeprefix("./") for media in xml.findall(".//media-rep")]
+                self.assertEqual(set(media_refs), {manifest["audio"], *(slot["image"] for slot in manifest["slots"])})
+                self.assertTrue(all(name in archive.namelist() for name in media_refs))
+                guide = archive.read("timeline_guide.md").decode("utf-8")
+                self.assertLess(guide.index(SEO_TITLES[0]), guide.index("## Thông tin dựng"))
+                self.assertIn(" ".join(SEO_TAGS), guide)
+            if len(uploaded) == 1:
+                raise RuntimeError("Telegram connection interrupted")
+            return 314
+
+        with TemporaryDirectory() as temp:
+            directory = Path(temp).resolve()
+            with (
+                patch("src.graph.workflow.beat_analyzer_node", return_value={}),
+                patch("src.graph.workflow.director_agent_node", return_value={"blueprint": blueprint}),
+                patch("src.graph.workflow.critic_node", return_value={"blueprint": blueprint}),
+                patch.object(asset_builder, "_create_image_client", return_value=None),
+                patch.object(asset_builder, "_fetch_background", side_effect=fetch),
+                patch.object(asset_builder, "IMAGE_PAUSE_SECONDS", 0),
+                patch.object(packager, "_send_document", side_effect=upload),
+                patch.object(packager, "TELEGRAM_COMPACT_THRESHOLD", 1),
+                patch.dict("os.environ", {"KEEP_LATEST_BUNDLES": "3"}),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "image provider interrupted"):
+                    run_workflow({**state, "output_dir": directory})
+                run_dir, = (directory / ".runs").glob("run-*")
+                fail_generation = False
+                with self.assertRaisesRegex(RuntimeError, "Telegram connection interrupted"):
+                    run_workflow({"run_dir": run_dir})
+                self.assertEqual(calls.count(1), 1)
+                self.assertEqual(calls.count(2), 2)
+                self.assertEqual(len(calls), len(slots) + 1)
+                pending = read_delivery(run_dir)
+                self.assertIsNone(pending["message_id"])
+                result = run_workflow({"run_dir": run_dir})
+                self.assertEqual(uploaded[0], uploaded[1])
+                self.assertEqual(result["telegram_message_id"], 314)
+                self.assertTrue(result["archive_path"].is_file())
+                handoff = result["capcut_import_zip"]
+                self.assertEqual(handoff, run_dir / uploaded[0].name)
+                self.assertFalse(uploaded[0].exists())
+                with ZipFile(handoff) as telegram_attachment:
+                    self.assertIn("01_slot.jpg", telegram_attachment.namelist())
+                with ZipFile(result["archive_path"]) as full:
+                    self.assertIn("01_slot.png", full.namelist())
+                self.assertEqual(run_workflow({"run_dir": run_dir})["telegram_message_id"], 314)
+                self.assertEqual(len(uploaded), 2)
+                import main
+
+                with patch("src.tools.capcut_draft.open_delivered_bundle", return_value=directory / "draft") as opener:
+                    self.assertEqual(main._open_delivery_draft(result), 0)
+                opener.assert_called_once_with(handoff)
+                self.assertFalse(handoff.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

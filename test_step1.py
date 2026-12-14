@@ -30,8 +30,12 @@ def main() -> int:
     bpm = result["bpm"]
     print(f"BPM: {bpm:.2f}" if bpm is not None else "BPM: unavailable")
     print(f"Track duration: {result['audio_duration']:.6f} s")
-    cuts = ", ".join(f"{time:.6f}" for time in result["beat_drop_timestamps"])
+    first, last = result["slots"][0], result["slots"][-1]
+    print(f"Selected excerpt (s): {first.start_time:.6f}–{last.end_time:.6f}")
+    cuts = ", ".join(f"{time:.6f}" for time in result["cut_timestamps"])
     print(f"Cut times (s): {cuts or 'none'}")
+    if (drop := result["main_drop_timestamp"]) is not None:
+        print(f"Main drop (s): {drop:.6f}")
     print("Slot       Start (s)      End (s)     Duration (s)")
     for slot in result["slots"]:
         print(

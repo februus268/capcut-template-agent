@@ -1,0 +1,16 @@
+[
+  {
+    "theme": "Photo dump Sài Gòn sau mưa",
+    "archetype": "hook_only",
+    "hook": "Mưa tạnh rồi, đi ăn không?",
+    "slot_count": 8,
+    "notes": "Ví dụ khởi tạo. Mở bằng mái hiên ướt và một câu rủ đi ăn. Giữ bảy ảnh sau sạch chữ để người dùng thay ảnh quán quen."
+  },
+  {
+    "theme": "Giật nhịp 10 ảnh đi biển",
+    "archetype": "pure_beat_sync",
+    "hook": "",
+    "slot_count": 10,
+    "notes": "Ví dụ khởi tạo. Xen kẽ toàn cảnh biển và cận cảnh dép, vé xe hoặc đồ uống. Đặt cảnh vẫy nước ở nhịp mạnh đầu tiên."
+  }
+]

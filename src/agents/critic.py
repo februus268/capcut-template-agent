@@ -10,10 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from src.schemas.state import AgentState, DirectorUpdate, TemplateBlueprint
 from src.skills import load_skill
-from src.tools.llm import build_9router_client
+from src.tools.llm import invoke_structured, run_9router_request
 
 logger = logging.getLogger(__name__)
 MAX_HOOK_WORDS = 12
+MAX_HOOK_CHARS = 72
 BANNED_TERMS = re.compile(
     r"\b(?:8[\s-]*k|hyper[\s-]*realistic|octane[\s-]+render(?:ing)?|digital[\s-]+art|3[\s-]*d)\b",
     re.IGNORECASE,
@@ -61,6 +62,8 @@ def _violations(blueprint: TemplateBlueprint) -> dict[int, dict[CreativeField, s
             )
             if not 1 <= words <= max_words:
                 issues["text_hook_vi"] = f"{words} words (allowed range 1–{max_words})"
+            if len(hook) > MAX_HOOK_CHARS:
+                issues["text_hook_vi"] = f"Copy is longer than {MAX_HOOK_CHARS} characters."
             if BANNED_COPY.search(" ".join(re.findall(r"\w+", plain_hook))):
                 issues["text_hook_vi"] = (
                     f"Banned Vietnamese cliché ({words} words, maximum {max_words})"
@@ -101,7 +104,9 @@ def critic_node(state: AgentState) -> DirectorUpdate:
         "changes, with null for each field that needs no edit. Return an empty scenes list "
         "if there are no edits. Only revise visual_prompt if it has a listed issue. "
         "Respect the selected template archetype. Preserve intentional blank hooks and rewrite "
-        "rejected written copy as text. Honor the eight-word cap for hook_only.",
+        "rejected written copy as text. For hook_only, compare candidate lines against "
+        "slot 1's visible objects and action, and return a stronger candidate or rewrite when "
+        "appropriate. Keep the winning line conversational and at most eight words.",
         load_skill("critic_rubric_skill.md"),
         load_skill("analog_film_photography.md"),
         load_skill("retention_copywriting.md"),
@@ -114,20 +119,18 @@ def critic_node(state: AgentState) -> DirectorUpdate:
         "visual_style": state.get("visual_style"),
         "bpm": state.get("bpm"),
         "copy_archetype": state.get("copy_archetype"),
+        "hook_candidates_vi": blueprint.hook_candidates_vi,
         "slots": [slot.model_dump() for slot in slots or []],
         "scenes": [
             {**scene.model_dump(), "issues": findings.get(scene.slot_index, {})}
             for scene in blueprint.scenes
         ],
     }, ensure_ascii=False)
-    client = build_9router_client(timeout=90, max_retries=0)
-    try:
-        generator = client.with_structured_output(BlueprintRevision, method="function_calling")
-        revision = generator.invoke([("system", system_prompt), ("human", brief)])
-    except Exception as exc:
-        raise RuntimeError(f"9router blueprint correction failed ({type(exc).__name__}).") from None
-    if not isinstance(revision, BlueprintRevision):
-        raise ValueError("9router returned no structured blueprint correction.")
+    revision = run_9router_request(
+        "blueprint correction", lambda client, _: invoke_structured(
+            client, BlueprintRevision, [("system", system_prompt), ("human", brief)],
+        ), timeout=90,
+    )
     revised_scenes = {scene.slot_index: scene for scene in revision.scenes}
     if (
         len(revised_scenes) != len(revision.scenes)

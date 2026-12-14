@@ -1,0 +1,14 @@
+# Februus Studio UI/UX
+
+- Brand the workspace as Februus. Pair a geometric F monogram with the wordmark and the subtitle `CREATOR WORKSPACE`. Set the browser title to `Februus — Automated Template Studio`.
+- Use Streamlit with custom CSS and Be Vietnam Pro typography. Set the base to 16 px, pane headings to 20–22 px bold, primary copy and inputs to 15–16 px, and secondary copy to 13–14 px. Size the brand mark at 42 × 42 px and the wordmark at 24 px.
+- Use a `#0D0F12` canvas, `#14171C` panels, and `1px solid #232730` borders. Reserve `#F59E0B` for active states and small accents. Use `#F3F4F6` primary actions with `#0D0F12` labels. Use plain labels and functional icons for controls and conversation.
+- Use 20–24 px of pane padding and 16–20 px between sections. Give action buttons a 44 px minimum height, 15 px labels, and 12 × 18 px padding. Let control groups wrap when needed. Make the storyboard keyboard-scrollable up to 360 px with 10 × 12 px row padding. Center the 9:16 monitor at up to 340 px wide.
+- Hide the default Streamlit header, menu, footer and extra spacing. Preserve keyboard access, visible focus and readable contrast. Use restrained hover transitions and honor reduced motion.
+- Use a full-width studio grid with a 98% maximum width, `1rem 1.5rem` padding and desktop pane ratios of `[1.1, 1.5, 1.1]`. Stack the panes on small screens.
+- Keep source, template type, creative brief, preset chips and saved runs on the left. Offer exactly `Mẫu thường` and `Mẫu AI`. Label the AI action `Chuẩn bị mẫu AI` and identify its preview as illustrative until CapCut can regenerate from the replaceable image. Put the live six-stage tracker, checkpoint retry, CapCut SEO and storyboard in the center. Give the right pane a 9:16 monitor with Video and Ảnh views, FCPXML and ZIP downloads, and the local draft action.
+- Show router reachability in the header. Distinguish waiting, running, completed and failed agent stages with icon and text. Report when the router can be reached independently of whether a generation request succeeds.
+- Within `Mẫu thường`, offer `Lời bài hát` with automatic discovery by song name. In link mode offer an optional timed LRC or SRT file for the exact source recording. Report when timed lyrics are unavailable.
+- For `Mẫu thường`, show `Số ảnh` with an automatic recommendation after beat analysis. Display the number of replaceable photo slots and require approval before starting the storyboard and render. Keep the pending review attached to its saved run.
+- Attach retries to a specific saved run. Use the existing audio, approved blueprint and delivery receipt on resume. Show image and video previews only from actual bundle assets. Provide explicit controls to download the exact ZIP and open the matching local CapCut draft folder.
+- Keep Vietnamese interface text concise. Surface actionable errors without exposing credentials. Publishing remains a creator action.

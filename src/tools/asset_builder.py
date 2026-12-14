@@ -2,35 +2,45 @@
 
 import logging
 import os
+import re
 import time
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
 from html import escape
 from io import BytesIO
-from math import isclose
+from math import ceil, floor, isclose
 from pathlib import Path
 from random import randrange
 from shutil import copyfile, rmtree
-from tempfile import mkdtemp
-from unicodedata import normalize
+from tempfile import TemporaryDirectory, mkdtemp
+from unicodedata import combining, normalize
 from urllib.parse import quote
 
+import numpy as np
 import requests
 import soundfile as sf
 from dotenv import load_dotenv
 from openai import APIStatusError, OpenAI, OpenAIError
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from openai.types import ImagesResponse
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from src.schemas.state import AgentState, AssetBuildUpdate, BeatSlot, SceneBlueprint, TemplateBlueprint
+from src.schemas.state import (
+    MOTION_ARCHETYPES, AgentState, AssetBuildUpdate, BeatSlot, SceneBlueprint, TemplateArchetype, TemplateBlueprint,
+)
+from src.tools.audio_excerpt import fade_excerpt_edges
+from src.tools.capcut_ai import AI_HANDOFF_NAME, write_ai_handoff
+from src.tools.lyrics import LYRICS_NAME, write_lyrics_srt
 from src.tools.preview_video import render_preview
+from src.tools.timeline import Timeline, build_timeline
+from src.tools.visual_quality import check_image, image_signature, review_composition
 
 logger = logging.getLogger(__name__)
 
 SLOT_SIZE = (1080, 1920)
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
-OVERLAY_FONT_PATH = DEFAULT_OUTPUT_DIR.parent / "assets" / "fonts" / "BeVietnamPro-Bold.ttf"
+FONT_DIR = DEFAULT_OUTPUT_DIR.parent / "assets" / "fonts"
 # Project safe area defined in src/skills/tiktok_safe_zone_typography.md.
 TEXT_SAFE_ZONE = (120, 1200, 900, 1500)
 TEXT_SAFE_PADDING = 36
@@ -44,36 +54,53 @@ IMAGE_TIMEOUT = 90
 IMAGE_PAUSE_SECONDS = 4.0
 IMAGE_RETRY_DELAYS = (5, 10, 15)
 DEFAULT_9ROUTER_IMAGE_MODEL = "cx/gpt-image-2.5"
+DEFAULT_GEMINI_IMAGE_MODEL = "gemini-3.1-flash-image"
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 MAX_IMAGE_BYTES = 12 * 1024**2
+FONT_OPTIONS = {
+    "hook_only": ("Quicksand-Bold.ttf", "Quicksand[wght].ttf", "segoeuib.ttf", "arialbd.ttf"),
+    "lyric_vibe": ("Lora-BoldItalic.ttf", "Lora-Italic[wght].ttf", "georgiai.ttf", "DejaVuSerif-Italic.ttf"),
+}
+MODERN_FONT_OPTIONS = ("BeVietnamPro-Bold.ttf", "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf")
+BACKDROP_COLOR = (20, 20, 25)
+HookLayout = tuple[
+    ImageFont.FreeTypeFont, list[str], list[tuple[int, int, int, int]], list[int], int, int, int
+]
+BackgroundGenerator = Callable[[str, Path | None], Image.Image]
 
 
-def _load_overlay_font() -> ImageFont.FreeTypeFont:
-    for name in (str(OVERLAY_FONT_PATH), "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf", "Arial Bold.ttf"):
+def _load_overlay_font(archetype: TemplateArchetype = "hook_only") -> ImageFont.FreeTypeFont:
+    candidates = FONT_OPTIONS.get(archetype, MODERN_FONT_OPTIONS)
+    for name in dict.fromkeys((*candidates, *MODERN_FONT_OPTIONS, "Arial Bold.ttf")):
         try:
-            return ImageFont.truetype(name, size=TEXT_MAX_SIZE)
+            path = FONT_DIR / name
+            font = ImageFont.truetype(path if path.is_file() else name, size=TEXT_MAX_SIZE)
+            if "[wght]" in name:
+                font.set_variation_by_axes([700])
+            return font
         except OSError:
             continue
     raise RuntimeError("Restore assets/fonts/BeVietnamPro-Bold.ttf or install Segoe UI Bold.")
 
 
-def _wrap_hook(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> str:
+def _wrap_hook(text: str, font: ImageFont.FreeTypeFont, tracking: int, max_width: int) -> list[str]:
     lines: list[str] = []
     line = ""
     for word in text.split():
         candidate = f"{line} {word}" if line else word
-        if line and draw.textlength(candidate, font=font) > TEXT_WIDTH:
+        if line and font.getlength(candidate) + tracking * (len(candidate) - 1) > max_width:
             lines.append(line)
             line = word
         else:
             line = candidate
-    return "\n".join([*lines, line])
+    return [*lines, line]
 
 
 def _create_image_client() -> OpenAI | None:
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     base_url = os.getenv("OPENAI_BASE_URL", "").strip()
     if not api_key or not base_url:
-        logger.warning("9router image credentials are missing. Using Pollinations.")
+        logger.warning("9router image credentials are missing. Trying configured image fallbacks.")
         return None
     try:
         return OpenAI(api_key=api_key, base_url=base_url, timeout=IMAGE_TIMEOUT, max_retries=0)
@@ -88,6 +115,48 @@ def _fit_background(payload: BytesIO) -> Image.Image:
         ImageOps.exif_transpose(source, in_place=True)
         with source.convert("RGB") as rgb:
             return ImageOps.fit(rgb, SLOT_SIZE, method=Image.Resampling.LANCZOS)
+
+
+def _generate_gemini_background(prompt: str, reference: Path | None, *, api_key: str, model: str) -> Image.Image:
+    if not re.fullmatch(r"gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*", model):
+        raise ValueError("GEMINI_IMAGE_MODEL must be a Gemini image model ID.")
+    parts: list[dict[str, str | dict[str, str]]] = [{"text": prompt}]
+    if reference is not None:
+        with reference.open("rb") as source:
+            data = source.read(MAX_IMAGE_BYTES + 1)
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError("The Gemini reference image is too large.")
+        parts[0]["text"] = "Preserve the subject's identity, pose and framing in the reference image. " + prompt
+        parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64encode(data).decode("ascii")}})
+    with requests.post(
+        f"{GEMINI_MODELS_URL}/{model}:generateContent",
+        headers={"x-goog-api-key": api_key},
+        json={"contents": [{"parts": parts}], "generationConfig": {
+            "responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": "9:16"},
+        }},
+        timeout=IMAGE_TIMEOUT,
+        allow_redirects=False,
+    ) as response:
+        response.raise_for_status()
+        result = response.json()
+    if not isinstance(result, dict):
+        raise ValueError("Gemini returned an invalid image response.")
+    for candidate in result.get("candidates", []):
+        for part in candidate.get("content", {}).get("parts", []):
+            image = part.get("inlineData")
+            if part.get("thought") or not isinstance(image, dict):
+                continue
+            if image.get("mimeType") not in {"image/png", "image/jpeg", "image/webp"}:
+                continue
+            encoded = image.get("data")
+            if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+                raise ValueError("Gemini returned invalid or oversized image data.")
+            data = b64decode(encoded, validate=True)
+            if len(data) > MAX_IMAGE_BYTES:
+                raise ValueError("Gemini returned an oversized image.")
+            with BytesIO(data) as payload:
+                return _fit_background(payload)
+    raise ValueError("Gemini returned no final image.")
 
 
 def _download_background(
@@ -107,7 +176,15 @@ def _download_background(
         return _fit_background(payload)
 
 
-def _generate_background(client: OpenAI, model: str, prompt: str) -> Image.Image:
+def _generate_background(client: OpenAI, model: str, prompt: str, reference: Path | None = None) -> Image.Image:
+    if reference is not None:
+        with reference.open("rb") as source:
+            response = client.images.edit(
+                model=model, image=source, prompt=(
+                    "Preserve the original subject's identity, pose and framing. " + prompt
+                ),
+            )
+        return _decode_image_response(response)
     try:
         response = client.images.generate(model=model, prompt=prompt, size="1024x1792")
     except APIStatusError as exc:
@@ -116,6 +193,10 @@ def _generate_background(client: OpenAI, model: str, prompt: str) -> Image.Image
             raise
         time.sleep(IMAGE_PAUSE_SECONDS)
         response = client.images.generate(model=model, prompt=prompt, size="1024x1024")
+    return _decode_image_response(response)
+
+
+def _decode_image_response(response: ImagesResponse) -> Image.Image:
     if not response.data:
         raise ValueError("The image response is empty.")
     result = response.data[0]
@@ -144,12 +225,24 @@ def _generate_pollinations_background(visual_prompt: str, api_key: str) -> Image
 
 def _fetch_background(
     scene: SceneBlueprint, client: OpenAI | None, model: str, pollinations_key: str,
+    *, look: str, reference: Path | None, validate: Callable[[Image.Image], None],
+    gemini: BackgroundGenerator | None = None,
+    gemini_router_model: str = "",
 ) -> Image.Image:
+    prompt = (f"{scene.visual_prompt.strip()}\nVertical 9:16 photograph, without text, logos or watermarks."
+              f"\nShared visual direction: {look}")
     providers: dict[str, Callable[[], Image.Image]] = {}
     if client is not None:
-        providers["9router"] = partial(_generate_background, client, model, scene.visual_prompt)
+        if reference:
+            providers["9router reference edit"] = partial(_generate_background, client, model, prompt, reference)
+        providers["9router"] = partial(_generate_background, client, model, prompt)
+    if gemini_router_model:
+        if client is not None:
+            providers["Gemini via 9router"] = partial(_generate_background, client, gemini_router_model, prompt)
+    elif gemini is not None:
+        providers["Gemini"] = partial(gemini, prompt, reference)
     if pollinations_key:
-        providers["Pollinations Flux"] = partial(_generate_pollinations_background, scene.visual_prompt, pollinations_key)
+        providers["Pollinations Flux"] = partial(_generate_pollinations_background, prompt, pollinations_key)
 
     failures: dict[str, str] = {}
     if client is None:
@@ -168,6 +261,11 @@ def _fetch_background(
                 time.sleep(IMAGE_PAUSE_SECONDS)
             try:
                 background = generate()
+                try:
+                    validate(background)
+                except (OSError, ValueError):
+                    background.close()
+                    raise
             except (OpenAIError, OSError, ValueError, Image.DecompressionBombError) as exc:
                 status = None
                 if isinstance(exc, APIStatusError):
@@ -190,40 +288,152 @@ def _fetch_background(
     raise RuntimeError(f"Could not generate an AI background for slot {scene.slot_index} ({details}).")
 
 
+def _hook_layout(hook: str, base_font: ImageFont.FreeTypeFont, tracking: int) -> HookLayout | None:
+    layouts: list[HookLayout] = []
+    # Tracked lyric lines leave extra room for the soft halo.
+    extra_margin = 40 if tracking else 0
+    max_width, max_height = TEXT_WIDTH - extra_margin, TEXT_HEIGHT - extra_margin
+    for size in range(TEXT_MAX_SIZE, TEXT_MIN_SIZE - 1, -4):
+        font = base_font.font_variant(size=size)
+        if "[wght]" in str(base_font.path):
+            font.set_variation_by_axes([700])
+        lines = _wrap_hook(hook, font, tracking, max_width)
+        bounds = [font.getbbox(line, anchor="ls") for line in lines]
+        widths = [right - left + tracking * (len(line) - 1)
+                  for line, (left, _, right, _) in zip(lines, bounds, strict=True)]
+        step = round(size * 1.28)
+        top = min(i * step + bbox[1] for i, bbox in enumerate(bounds))
+        bottom = max(i * step + bbox[3] for i, bbox in enumerate(bounds))
+        if max(widths) <= max_width and bottom - top <= max_height and len(lines) <= 3:
+            layouts.append((font, lines, bounds, widths, step, top, bottom))
+            if len(lines) == 1:
+                break
+    if not layouts:
+        return None
+    return min(layouts, key=lambda layout: len(layout[1]))
+
+
+def _luminance(colors: np.ndarray) -> np.ndarray:
+    srgb = colors / 255.0
+    linear = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+    return linear @ np.array((0.2126, 0.7152, 0.0722))
+
+
+def _draw_hook_panel(
+    image: Image.Image, bounds: tuple[int, int, int, int], opacity: float, *, frosted: bool,
+) -> None:
+    left, top, right, bottom = bounds
+    box = (left - 26, top - 14, right + 26, bottom + 14)
+    width, height = box[2] - box[0], box[3] - box[1]
+    frame = (0, 0, width - 1, height - 1)
+    with Image.new("L", (width, height)) as mask:
+        draw = ImageDraw.Draw(mask)
+        if frosted:
+            draw.rounded_rectangle(frame, radius=24, fill=255)
+            with image.crop(box) as crop, crop.filter(ImageFilter.GaussianBlur(12)) as soft, \
+                    Image.new("RGB", crop.size, BACKDROP_COLOR) as dark, Image.blend(soft, dark, opacity) as tint:
+                image.paste(tint, box, mask)
+            with Image.new("RGBA", (width, height)) as border:
+                ImageDraw.Draw(border).rounded_rectangle(frame, radius=24, outline=(255, 255, 255, 64))
+                image.paste(border, box, border)
+        else:
+            draw.polygon(((16, 0), (width - 1, 0), (width - 17, height - 1), (0, height - 1)),
+                         fill=round(255 * opacity))
+            image.paste(BACKDROP_COLOR, box, mask)
+
+
+def _draw_spaced_line(
+    draw: ImageDraw.ImageDraw, position: tuple[float, float], line: str, font: ImageFont.FreeTypeFont,
+    fill: str | int, tracking: int,
+) -> None:
+    if not tracking:
+        draw.text(position, line, font=font, fill=fill, anchor="ls")
+        return
+
+    x, y = position
+    starts = [i for i, char in enumerate(line) if not combining(char)]
+    for index, (start, end) in enumerate(zip(starts, [*starts[1:], len(line)])):
+        offset = font.getlength(line[:start]) + index * tracking
+        draw.text((x + offset, y), line[start:end], font=font, fill=fill, anchor="ls")
+
+
 def _draw_hook(
-    image: Image.Image, scene: SceneBlueprint, base_font: ImageFont.FreeTypeFont
+    image: Image.Image, scene: SceneBlueprint, base_font: ImageFont.FreeTypeFont,
+    archetype: TemplateArchetype = "hook_only",
 ) -> None:
     hook = normalize("NFC", scene.text_hook_vi).strip()
     if not hook:
         return
-    draw = ImageDraw.Draw(image)
-    layouts = []
-    for size in range(TEXT_MAX_SIZE, TEXT_MIN_SIZE - 1, -4):
-        font = base_font.font_variant(size=size)
-        text = _wrap_hook(draw, hook, font)
-        spacing = size // 5
-        left, top, right, bottom = draw.multiline_textbbox(
-            (0, 0), text, font=font, align="center", spacing=spacing
-        )
-        line_count = text.count("\n") + 1
-        if right - left <= TEXT_WIDTH and bottom - top <= TEXT_HEIGHT and line_count <= 3:
-            layouts.append((line_count, font, text, spacing, (left, top, right, bottom)))
-            if line_count == 1:
-                break
-    if not layouts:
+    lifestyle = archetype == "hook_only"
+    lyric = archetype == "lyric_vibe"
+    action = archetype in MOTION_ARCHETYPES
+    hook = hook.upper() if action else hook
+    tracking = 1 if lyric else 0
+    layout = _hook_layout(hook, base_font, tracking)
+    if layout is None:
         raise ValueError(f"The text hook for slot {scene.slot_index} is too long for the overlay.")
 
-    _, font, text, spacing, (left, top, right, bottom) = min(layouts, key=lambda layout: layout[0])
+    font, lines, bounds, widths, step, top, bottom = layout
     safe_left, safe_top, safe_right, safe_bottom = TEXT_SAFE_ZONE
-    x = (safe_left + safe_right - left - right) / 2
-    y = (safe_top + safe_bottom - top - bottom) / 2
-    with Image.new("L", image.size) as shadow:
-        ImageDraw.Draw(shadow).multiline_text(
-            (x, y + 4), text, font=font, fill=200, align="center", spacing=spacing
-        )
-        with shadow.filter(ImageFilter.GaussianBlur(radius=5)) as blurred:
-            image.paste((0, 0, 0), (0, 0, *image.size), blurred)
-    draw.multiline_text((x, y), text, font=font, fill="white", align="center", spacing=spacing)
+    cx = (safe_left + safe_right) / 2
+    cy = (safe_top + safe_bottom) / 2
+    y = cy - (top + bottom) / 2
+    half_width = max(widths) / 2
+    box = (floor(cx - half_width), floor(y + top), ceil(cx + half_width), ceil(y + bottom))
+    positions = [(cx - width / 2 - bbox[0], y + i * step)
+                 for i, (width, bbox) in enumerate(zip(widths, bounds, strict=True))]
+    with image.crop(box) as region:
+        luminance = _luminance(np.asarray(region, dtype=float))
+    brightness, peak = float(luminance.mean()), float(luminance.max())
+    if lifestyle:
+        # The blur can sample light pixels outside the glyph bounds.
+        with image.crop((box[0] - 26, box[1] - 14, box[2] + 26, box[3] + 14)) as region:
+            peak = float(_luminance(np.asarray(region, dtype=float)).max())
+    text_color = "#FFFDF7" if lifestyle else "#F0F4FF" if lyric else "#FFE600" if action else "#FFFFFF"
+    accent = "#FFD88F" if brightness < 0.26 else "#FFBEA3"
+    colors = (text_color, accent) if lifestyle else (text_color,)
+    text_luma = float(_luminance(np.array([ImageColor.getrgb(color) for color in colors])).min())
+    ceiling = (text_luma + 0.05) / 4.5 - 0.05
+    dark_luma = float(_luminance(np.array([BACKDROP_COLOR])).item())
+    minimum_opacity = (peak - ceiling) / (peak - dark_luma) if peak > ceiling else 0.0
+
+    if lifestyle or action:
+        base_opacity = 0.45 if lifestyle else 0.62
+        opacity = max(base_opacity + brightness * 0.1, minimum_opacity)
+        _draw_hook_panel(image, box, opacity, frosted=lifestyle)
+    elif minimum_opacity:
+        # Feather darkening around the glyphs to keep the photo visible between lines.
+        left, top, right, bottom = box
+        halo_box = (left - 32, top - 32, right + 32, bottom + 32)
+        halo_left, halo_top, halo_right, halo_bottom = halo_box
+        with Image.new("L", (halo_right - halo_left, halo_bottom - halo_top)) as glyphs:
+            glyph_draw = ImageDraw.Draw(glyphs)
+            for line, (x, baseline) in zip(lines, positions, strict=True):
+                _draw_spaced_line(glyph_draw, (x - halo_left, baseline - halo_top), line, font, 255, tracking)
+            strength = min(1.0, minimum_opacity + 0.06)
+            with glyphs.filter(ImageFilter.MaxFilter(25)) as expanded, \
+                    expanded.filter(ImageFilter.GaussianBlur(7)) as softened, \
+                    softened.point(lambda value: round(value * strength)) as halo:
+                image.paste(BACKDROP_COLOR, halo_box, halo)
+
+    if not lifestyle:
+        with Image.new("L", image.size) as shadow:
+            shadow_draw = ImageDraw.Draw(shadow)
+            for line, (x, baseline) in zip(lines, positions, strict=True):
+                _draw_spaced_line(shadow_draw, (x, baseline + 5), line, font,
+                                  min(255, round(170 + 85 * brightness)), tracking)
+            with shadow.filter(ImageFilter.GaussianBlur(9 if lyric else 5)) as blurred:
+                image.paste((0, 0, 0), (0, 0, *image.size), blurred)
+
+    accent_word = max(re.findall(r"\b[^\W\d_]+\b", hook), key=len, default="") if lifestyle else ""
+    draw = ImageDraw.Draw(image)
+    for line, position in zip(lines, positions, strict=True):
+        _draw_spaced_line(draw, position, line, font, text_color, tracking)
+        if accent_word and (match := re.search(rf"\b{re.escape(accent_word)}\b", line)):
+            x, baseline = position
+            draw.text((x + font.getlength(line[:match.start()]), baseline), accent_word,
+                      font=font, fill=accent, anchor="ls")
+            accent_word = ""
 
 
 def _render_slot(
@@ -235,13 +445,36 @@ def _render_slot(
     client: OpenAI | None,
     image_model: str,
     pollinations_key: str,
+    archetype: TemplateArchetype,
+    *, look: str, reference: Path | None, validate: Callable[[Image.Image], None],
+    gemini: BackgroundGenerator | None = None,
+    gemini_router_model: str = "",
 ) -> None:
-    with _fetch_background(scene, client, image_model, pollinations_key) as image:
-        image.paste((0, 0, 0), (0, 0, *image.size), vignette)
-        image.save(clean_path, quality=92, optimize=True)
-        if base_font is not None:
-            _draw_hook(image, scene, base_font)
-        image.save(path, optimize=True)
+    with _fetch_background(scene, client, image_model, pollinations_key,
+                           look=look, reference=reference, validate=validate, gemini=gemini,
+                           gemini_router_model=gemini_router_model) as image:
+        with TemporaryDirectory(dir=path.parent, prefix=".slot-") as temp:
+            staged = Path(temp)
+            image.paste((0, 0, 0), (0, 0, *image.size), vignette)
+            image.save(staged / clean_path.name, quality=92, optimize=True)
+            if base_font is not None:
+                _draw_hook(image, scene, base_font, archetype)
+            image.save(staged / path.name, optimize=True)
+            path.unlink(missing_ok=True)
+            (staged / clean_path.name).replace(clean_path)
+            (staged / path.name).replace(path)
+
+
+def _valid_slot(path: Path, clean_path: Path) -> bool:
+    try:
+        for image_path, kind in ((path, "PNG"), (clean_path, "JPEG")):
+            with Image.open(image_path, formats=(kind,)) as image:
+                if image.size != SLOT_SIZE:
+                    return False
+                image.load()
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _prepare_audio(source: Path, asset_dir: Path, start: float, end: float) -> Path:
@@ -257,6 +490,7 @@ def _prepare_audio(source: Path, asset_dir: Path, start: float, end: float) -> P
             samples = audio.read(end_sample - first_sample, dtype="float32", always_2d=True)
             if len(samples) != end_sample - first_sample:
                 raise RuntimeError("The source audio ended before the last beat slot.")
+            fade_excerpt_edges(samples, sample_rate)
             trimmed = asset_dir / "audio.wav"
             sf.write(trimmed, samples, sample_rate, subtype="PCM_16")
             return trimmed
@@ -273,41 +507,57 @@ def _markdown_text(value: str) -> str:
 
 def _write_guide(
     path: Path,
-    audio_path: Path,
-    slots: list[BeatSlot],
-    image_paths: list[Path],
+    timeline: Timeline,
     blueprint: TemplateBlueprint,
 ) -> None:
-    start = slots[0].start_time
-    end = slots[-1].end_time
-    lines = [
-        "# CapCut timeline guide",
+    lines = ["# Hướng dẫn ráp template CapCut", ""]
+    if timeline.seo_titles or timeline.seo_hashtags:
+        lines.extend(("## SEO khi đăng trên CapCut", ""))
+        if timeline.seo_titles:
+            lines.extend(("**Tiêu đề gợi ý**", ""))
+            lines.extend(f"{index}. {_markdown_text(title)}" for index, title in enumerate(timeline.seo_titles, 1))
+            lines.append("")
+        if timeline.seo_hashtags:
+            lines.extend(("**Hashtag gợi ý**", "", f"`{' '.join(timeline.seo_hashtags)}`", ""))
+        lines.extend(("## Thông tin dựng", ""))
+    lines.extend((
+        f"**Chủ đề** — {_markdown_text(timeline.theme)}",
+        f"**Archetype** — `{timeline.archetype}`",
+        f"**Gợi ý CapCut** — {_markdown_text(timeline.capcut_ai_effect_tip)}",
         "",
-        f"**Theme** — {_markdown_text(blueprint.theme)}",
-        f"**Archetype** — `{blueprint.archetype}`",
-        f"**CapCut AI effect tip** — {_markdown_text(blueprint.capcut_ai_effect_tip)}",
+        "1. Tạo dự án dọc 9:16, 1080 × 1920, 30 fps.",
+        f"2. Đặt `{timeline.audio}` ở frame 0. Dùng các mốc frame dưới đây để canh ảnh.",
+        "3. Dùng ảnh slot có chữ sẵn, hoặc lấy ảnh trong `clean_bg/` và thêm chữ từ cột Hook.",
+        "4. Giữ nguyên mốc cắt. Với Dissolve, Whip và Zoom Match, dùng hình trước trên lớp phụ. "
+        "Với Flash hoặc Dip, dùng một lớp trắng hoặc đen rồi giảm độ mờ theo số frame ghi ở bảng.",
+        "5. Nếu dựng bằng Final Cut Pro, giải nén cả gói và nhập `timeline.fcpxml` để giữ nhịp cắt và keyframe chuyển động.",
         "",
-        "1. Create a 9:16 project at 1080 × 1920.",
-        f"2. Import `{audio_path.name}` and place it at 0.000000 s on the timeline.",
-        "3. Import the PNGs. Place each image between the start and end times below.",
-        "4. Apply transitions between slots at their listed start times. Add each effect within its slot.",
+        f"Đoạn nhạc gốc: {timeline.source_start_seconds:.3f}–{timeline.source_end_seconds:.3f} giây.",
+        "Mốc frame tính từ đầu đoạn xuất. Frame kết thúc là mốc bắt đầu của slot kế tiếp.",
         "",
-        f"The exported audio covers {start:.6f}–{end:.6f} s of the source MP3.",
-        "All times in the table are measured from the start of the exported audio.",
-        "The Vietnamese hooks are already rendered into the PNGs.",
-        "",
-        "| Slot | Image | Start (s) | End (s) | Duration (s) | Hook | Transition | Effect |",
-        "| ---: | --- | ---: | ---: | ---: | --- | --- | --- |",
-    ]
-    for slot, image_path, scene in zip(slots, image_paths, blueprint.scenes, strict=True):
+        "| Slot | Ảnh | Frame đầu | Frame kết thúc | Bắt đầu (s) | Thời lượng (s) | Hook | Chuyển cảnh | Chuyển động |",
+        "| ---: | --- | ---: | ---: | ---: | ---: | --- | --- | --- |",
+    ))
+    labels = {"hard_cut": "Cắt thẳng", "dissolve": "Dissolve", "flash": "Flash trắng",
+              "dip_to_black": "Dip đen", "whip_left": "Whip trái", "whip_right": "Whip phải",
+              "zoom_match": "Zoom Match", "pull_match": "Thu khung nối cảnh",
+              "roll_reveal": "Xoay hé lộ", "push_up": "Đẩy khung lên",
+              "none": "Giữ khung", "slow_zoom": "Zoom nhẹ 100–105%", "punch_in": "Punch-in",
+              "drift_left": "Trôi trái", "drift_right": "Trôi phải", "tilt_pulse": "Nghiêng theo nhịp",
+              "beat_pump": "Beat-pump 122% → 102% trong 0,25 giây",
+              "pull_back": "Thu zoom", "snap_pan": "Lắc ngang theo nhịp", "lift": "Nâng khung"}
+    for slot in timeline.slots:
+        transition = labels.get(slot.transition, slot.transition)
+        if slot.transition == "flash" and slot.motion == "beat_pump":
+            transition += " 0,08 giây"
         lines.append(
-            f"| {slot.index} | `{image_path.name}` | {slot.start_time - start:.6f} | "
-            f"{slot.end_time - start:.6f} | {slot.duration:.6f} | "
-            f"{_markdown_text(scene.text_hook_vi)} | {_markdown_text(scene.capcut_transition)} | "
-            f"{_markdown_text(scene.capcut_effect)} |"
+            f"| {slot.index} | `{slot.image}` | {slot.start_frame} | {slot.end_frame} | "
+            f"{slot.start_frame / timeline.fps:.3f} | {(slot.end_frame - slot.start_frame) / timeline.fps:.3f} | "
+            f"{_markdown_text(slot.text_hook_vi)} | {transition} ({slot.transition_frames} frame) | "
+            f"{labels.get(slot.motion, slot.motion)} |"
         )
 
-    lines.extend(("", "## Scene directions"))
+    lines.extend(("", "## Gợi ý hình ảnh"))
     for scene in blueprint.scenes:
         lines.extend((
             "",
@@ -315,13 +565,15 @@ def _write_guide(
             "",
             _markdown_text(scene.description),
             "",
-            f"**Visual prompt** — {_markdown_text(scene.visual_prompt)}",
+            f"**Prompt ảnh** — {_markdown_text(scene.visual_prompt)}",
         ))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
     """Build the assets for a contiguous range of beat slots."""
+    from src.tools.fcpxml import FCPXML_NAME, write_fcpxml
+
     slots = state.get("slots")
     blueprint = state.get("blueprint")
     if not slots or blueprint is None:
@@ -344,7 +596,8 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
 
     output_dir = Path(state.get("output_dir", DEFAULT_OUTPUT_DIR)).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    asset_dir = Path(mkdtemp(dir=output_dir, prefix="capcut_"))
+    asset_dir = state.get("asset_dir") or Path(mkdtemp(dir=output_dir, prefix="capcut_"))
+    asset_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Building %d slot images in %s", len(slots), asset_dir)
     try:
         audio_path = _prepare_audio(
@@ -353,34 +606,107 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         width = max(2, len(str(slots[-1].index)))
         image_paths = [asset_dir / f"{slot.index:0{width}d}_slot.png" for slot in slots]
         clean_dir = asset_dir / "clean_bg"
-        clean_dir.mkdir()
+        clean_dir.mkdir(exist_ok=True)
         clean_paths = [clean_dir / path.with_suffix(".jpg").name for path in image_paths]
-        font = _load_overlay_font() if any(scene.text_hook_vi.strip() for scene in blueprint.scenes) else None
+        font = (_load_overlay_font(blueprint.archetype)
+                if any(scene.text_hook_vi.strip() for scene in blueprint.scenes) else None)
         load_dotenv(DEFAULT_OUTPUT_DIR.parent / ".env")
         image_model = os.getenv("OPENAI_IMAGE_MODEL", "").strip() or DEFAULT_9ROUTER_IMAGE_MODEL
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        gemini_model = os.getenv("GEMINI_IMAGE_MODEL", "").strip() or DEFAULT_GEMINI_IMAGE_MODEL
+        gemini_router_model = os.getenv("OPENAI_GEMINI_IMAGE_MODEL", "").strip()
+        gemini = partial(_generate_gemini_background, api_key=gemini_key, model=gemini_model) if gemini_key else None
         pollinations_key = os.getenv("POLLINATIONS_API_KEY", "").strip()
+        vision_model = os.getenv("OPENAI_VISION_MODEL", "").strip()
+        look = state.get("visual_style") or blueprint.theme
+        previous: list[np.ndarray] = []
+        # Validate measurable copy fit before paying for image generation.
+        if font is not None:
+            for scene in blueprint.scenes:
+                hook = normalize("NFC", scene.text_hook_vi).strip()
+                if hook and _hook_layout(hook, font, int(blueprint.archetype == "lyric_vibe")) is None:
+                    raise ValueError(f"Text does not fit in the safe area for slot {scene.slot_index}.")
         with (
             (_create_image_client() or nullcontext()) as image_client,
             Image.radial_gradient("L").resize(SLOT_SIZE).point(
                 lambda tone: 36 + 73 * tone // 255
             ) as vignette,
         ):
+            generated = False
             for index, (path, clean_path, scene) in enumerate(
                 zip(image_paths, clean_paths, blueprint.scenes, strict=True)
             ):
-                if index:
-                    time.sleep(IMAGE_PAUSE_SECONDS)
-                _render_slot(
-                    path, clean_path, scene, vignette, font, image_client, image_model, pollinations_key
-                )
+                if _valid_slot(path, clean_path):
+                    logger.info("Resuming with completed slot %d.", scene.slot_index)
+                else:
+                    if generated:
+                        time.sleep(IMAGE_PAUSE_SECONDS)
+                    reference = (clean_paths[index - 1]
+                                 if blueprint.archetype == "ai_transformation" and index % 2 else None)
+
+                    def validate(image: Image.Image) -> None:
+                        nonlocal vision_model
+                        has_hook = bool(scene.text_hook_vi.strip())
+                        with image.copy() as comparable:
+                            comparable.paste((0, 0, 0), (0, 0, *comparable.size), vignette)
+                            check_image(comparable, previous, needs_copy_space=has_hook)
+                        if vision_model and image_client is not None:
+                            if not review_composition(image_client, vision_model, image,
+                                                      has_hook=has_hook, reference=reference,
+                                                      hook_only_copy=(scene.text_hook_vi
+                                                                      if blueprint.archetype == "hook_only" else "")):
+                                logger.warning("Vision review is unavailable. Using local image checks.")
+                                vision_model = ""
+
+                    _render_slot(
+                        path, clean_path, scene, vignette, font, image_client, image_model,
+                        pollinations_key, blueprint.archetype, look=look, reference=reference,
+                        validate=validate,
+                        gemini=gemini,
+                        gemini_router_model=gemini_router_model,
+                    )
+                    generated = True
+                with Image.open(clean_path) as finished:
+                    previous.append(image_signature(finished))
         logger.info("Rendered %d AI backgrounds.", len(slots))
-        guide_path = asset_dir / "timeline_guide.md"
-        _write_guide(guide_path, audio_path, slots, image_paths, blueprint)
+        timeline = build_timeline(slots, blueprint, audio_path.name, state)
+        manifest_path = asset_dir / "timeline.json"
+        manifest = timeline.model_dump_json(indent=2) + "\n"
         preview_path = asset_dir / "preview_video.mp4"
-        logger.info("Rendering %s", preview_path.name)
-        render_preview(preview_path, image_paths, slots, audio_path, archetype=blueprint.archetype)
+        if not (preview_path.is_file() and manifest_path.is_file()
+                and manifest_path.read_text(encoding="utf-8") == manifest):
+            logger.info("Rendering %s", preview_path.name)
+            with TemporaryDirectory(dir=asset_dir, prefix=".preview-") as temp:
+                staged_preview = Path(temp) / preview_path.name
+                render_preview(staged_preview, timeline, asset_dir)
+                staged_preview.replace(preview_path)
+        manifest_path.write_text(manifest, encoding="utf-8")
+        fcpxml_path = asset_dir / FCPXML_NAME
+        write_fcpxml(fcpxml_path, timeline)
+        guide_path = asset_dir / "timeline_guide.md"
+        _write_guide(guide_path, timeline, blueprint)
+        if timeline.lyrics:
+            write_lyrics_srt(asset_dir / LYRICS_NAME, timeline.lyrics, timeline.fps)
+            with guide_path.open("a", encoding="utf-8") as guide:
+                guide.write(
+                    "\n## Lời bài hát\n\n"
+                    "Draft CapCut có lớp chữ Lời bài hát. Có thể nhập lại `lyrics.srt` từ đầu timeline "
+                    "để dùng đúng mốc của đoạn nhạc đã cắt.\n"
+                )
+        if state.get("template_kind") == "capcut_ai":
+            write_ai_handoff(asset_dir / AI_HANDOFF_NAME, timeline, blueprint)
+            guide = guide_path.read_text(encoding="utf-8")
+            guide_path.write_text(
+                "# Gói soạn Mẫu AI CapCut\n\n"
+                f"Dùng `{AI_HANDOFF_NAME}` để xem ảnh mẫu, prompt và mốc biến hình. "
+                "Hai cảnh Before và After dùng chung một ảnh thay thế trong thiết kế mẫu. "
+                "Ảnh After trong gói là bản minh họa. Liên kết slot ảnh với tác vụ AI cần được "
+                "thiết lập trong luồng tác giả CapCut.\n\n" + guide,
+                encoding="utf-8",
+            )
     except Exception as exc:
-        rmtree(asset_dir, ignore_errors=True)
+        if "asset_dir" not in state and asset_dir.resolve() == asset_dir and asset_dir.parent == output_dir:
+            rmtree(asset_dir, ignore_errors=True)
         raise RuntimeError(f"Could not build assets in '{asset_dir}': {exc}") from exc
 
     logger.info("Built %d slots with %s and %s", len(slots), audio_path.name, guide_path.name)
@@ -391,4 +717,6 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         "preview_video_path": preview_path,
         "rendered_audio_path": audio_path,
         "timeline_guide_path": guide_path,
+        "timeline_manifest_path": manifest_path,
+        "fcpxml_path": fcpxml_path,
     }
