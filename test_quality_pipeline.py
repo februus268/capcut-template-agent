@@ -31,7 +31,7 @@ from src.tools.beat_analyzer import _select_clip_cuts, beat_analyzer_node, sugge
 from src.tools.capcut_desktop import find_project_cover
 from src.tools.capcut_ai import AI_HANDOFF_NAME, CapCutAIHandoff, single_photo_slots, write_ai_handoff
 from src.tools.fcpxml import write_fcpxml
-from src.tools.lyrics import align_lyrics, parse_lyrics, write_lyrics_srt, youtube_lyric_cues
+from src.tools.lyrics import align_lyrics, lyric_layout, parse_lyrics, write_lyrics_srt, youtube_lyric_cues
 from src.tools.preview_video import _zoom_factor, render_preview
 from src.tools.run_checkpoint import load_render_checkpoint, read_delivery
 from src.tools.timeline import build_timeline
@@ -352,6 +352,23 @@ class GeminiBackgroundTests(unittest.TestCase):
 
 
 class QualityPipelineTests(unittest.TestCase):
+    def test_lyric_layout_wraps_vietnamese_words_without_splitting_them(self):
+        text = "Yêu một người chẳng dám đánh mất xa bờ,"
+        for width, height in ((1080, 1920), (360, 640)):
+            for phrase in (
+                text,
+                "Đường phố sau mưa sáng đèn, mình cứ đi thôi",
+                "Nhịp trống thật nhanh — zoom-in rồi giữ đúng 1,5 giây",
+                "cafe\u0301 chiều mưa ☕ rồi nghe câu này",
+                "W" * 70,
+            ):
+                with self.subTest(width=width, phrase=phrase):
+                    wrapped, font, _ = lyric_layout(phrase, width, height)
+                    if phrase == text:
+                        self.assertIn("\n", wrapped)
+                    self.assertEqual(wrapped.split(), phrase.split())
+                    self.assertTrue(all(font.getlength(line) <= width * 0.65 for line in wrapped.splitlines()))
+
     def test_lyrics_align_to_audio_excerpt_and_stay_editable_across_cuts(self):
         lrc = "[offset:100]\n[00:09.60]Đèn phố lên\n[00:10.60]Mình đi qua hiên\n[00:12.10]\n".encode()
         cues = parse_lyrics("song.lrc", lrc)
@@ -405,7 +422,21 @@ class QualityPipelineTests(unittest.TestCase):
                 self.assertTrue(track["segments"][0]["common_keyframes"])
                 text_material = project["materials"]["texts"][0]
                 self.assertEqual(text_material["font_name"], "Lora")
+                self.assertEqual(text_material["type"], "text")
+                self.assertFalse(text_material["force_apply_line_max_width"])
                 self.assertFalse(json.loads(text_material["content"])["styles"][0]["strokes"])
+                hook = "Tưởng deadline xong, ai ngờ sếp nhắn"
+                hook_slot = timeline.slots[0].model_copy(update={"text_hook_vi": hook})
+                hook_timeline = timeline.model_copy(update={
+                    "archetype": "hook_only", "lyrics": [], "slots": [hook_slot, timeline.slots[1]],
+                })
+                hook_draft = export_draft(hook_timeline, folder / "drafts", "hook", audio)
+                hook_project = json.loads((hook_draft / "draft_content.json").read_text(encoding="utf-8"))
+                hook_material = hook_project["materials"]["texts"][0]
+                hook_markdown = json.loads(hook_material["content"])["text"]
+                self.assertEqual(hook_markdown.split(), hook.split())
+                self.assertEqual(hook_material["type"], "text")
+                self.assertEqual(hook_material["line_max_width"], 1.0)
 
     def test_music_excerpts_avoid_repeated_gaps_and_keep_trim_timing(self):
         rate = 8000

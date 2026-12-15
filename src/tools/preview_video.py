@@ -4,40 +4,22 @@ from bisect import bisect_right
 from functools import lru_cache
 from math import ceil, cos, floor, inf, nextafter, radians, sin
 from pathlib import Path
-from textwrap import fill
 
 import numpy as np
 from moviepy import AudioFileClip, VideoClip
 from numpy.typing import NDArray
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter
 
 from src.tools.edit_effects import Pose, motion_pose, transition_pose
-from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, LYRIC_FONT, lyric_entry_frames
+from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, lyric_entry_frames, lyric_layout
 from src.tools.timeline import FLASH_SECONDS, Motion, Timeline
 
 def _lyric_overlay(text: str, width: int, height: int) -> Image.Image:
-    size = max(9, round(width * 0.052))
-
-    def load_font(px: int) -> ImageFont.FreeTypeFont:
-        if LYRIC_FONT.is_file():
-            font = ImageFont.truetype(LYRIC_FONT, px)
-            font.set_variation_by_axes([700])
-            return font
-        return ImageFont.load_default(size=px)
-
-    font = load_font(size)
-    limit = round(width * 0.65)
+    wrapped, font, _ = lyric_layout(text, width, height)
     halo = max(2, round(width * 0.009))
     padding = 3 * halo
-    chars = max(8, int(limit / max(1, font.getlength("a"))))
-    wrapped = "\n".join(fill(row, width=chars) for row in text.splitlines())
     with Image.new("L", (1, 1)) as probe:
-        measure = ImageDraw.Draw(probe)
-        bounds = measure.multiline_textbbox((0, 0), wrapped, font=font, align="center")
-        fit = min(1.0, limit / max(1, bounds[2] - bounds[0]), height * 0.11 / max(1, bounds[3] - bounds[1]))
-        if fit < 1.0:
-            font = load_font(max(6, int(size * fit)))
-            bounds = measure.multiline_textbbox((0, 0), wrapped, font=font, align="center")
+        bounds = ImageDraw.Draw(probe).multiline_textbbox((0, 0), wrapped, font=font, align="center")
     left, top, right, bottom = floor(bounds[0]), floor(bounds[1]), ceil(bounds[2]), ceil(bounds[3])
     overlay = Image.new("RGBA", (right - left + 2 * padding, bottom - top + 2 * padding))
     x, y = padding - left, padding - top

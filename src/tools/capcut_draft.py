@@ -12,15 +12,17 @@ from hashlib import file_digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time_ns
+from typing import cast
 from uuid import UUID, uuid4
 from zipfile import ZipExtFile, ZipFile
 
 from filelock import FileLock
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
+from src.schemas.state import MOTION_ARCHETYPES, TemplateArchetype
 from src.tools.capcut_ai import AI_HANDOFF_NAME
 from src.tools.edit_effects import QUICK_MOTIONS, motion_pose, transition_pose
-from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, LYRIC_FONT, lyric_entry_frames
+from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, LYRIC_FONT, lyric_entry_frames, lyric_layout
 from src.tools.run_checkpoint import atomic_text
 from src.tools.timeline import Timeline
 
@@ -46,7 +48,7 @@ def style_hook_captions(draft: dict, font_path: Path) -> int:
         material = materials[hook["material_id"]]
         content = json.loads(material["content"])
         text = content["text"]
-        width = font.getlength(text)
+        width = max(font.getlength(line) for line in text.splitlines())
         size = round(min(11.5, 11.5 * 725 / max(1, width)), 2)
         base = deepcopy(content["styles"][0])
         base.update(size=size, bold=True, strokes=[],
@@ -171,6 +173,11 @@ def export_draft(
         project.add_track(cc.TrackType.audio, "Nhạc")
         project.add_segment(cc.AudioSegment(audio_material, cc.Timerange(0, audio_duration)), "Nhạc")
         if any(slot.text_hook_vi.strip() for slot in timeline.slots):
+            from src.tools.asset_builder import _hook_layout, _load_overlay_font
+
+            hook_style = cast(TemplateArchetype, timeline.archetype)
+            hook_font = _load_overlay_font(hook_style)
+            hook_tracking = int(hook_style == "lyric_vibe")
             project.add_track(cc.TrackType.text, "Chữ")
         has_transitions = any(slot.transition != "hard_cut" for slot in timeline.slots)
         if has_transitions:
@@ -226,9 +233,20 @@ def export_draft(
                         segment.add_keyframe(cc.KeyframeProperty.rotation, offset, pose.angle)
             project.add_segment(segment, "Ảnh và clip")
             if slot.text_hook_vi.strip():
+                hook = slot.text_hook_vi.strip()
+                if hook_style in MOTION_ARCHETYPES:
+                    hook = hook.upper()
+                hook_layout = _hook_layout(hook, hook_font, hook_tracking)
+                # Older bundles can contain hooks that exceed the current editor's limits.
+                if hook_layout is None:
+                    wrapped, _, scale = lyric_layout(hook, timeline.width, timeline.height)
+                else:
+                    wrapped = "\n".join(hook_layout[1])
+                    scale = 1.0
                 title = cc.TextSegment(
-                    slot.text_hook_vi, timing,
-                    style=cc.TextStyle(size=8, bold=True, align=1, auto_wrapping=True, max_line_width=0.79),
+                    wrapped, timing,
+                    style=cc.TextStyle(size=8 * scale, bold=True, align=1,
+                                       auto_wrapping=False, max_line_width=1.0),
                     clip_settings=cc.ClipSettings(transform_y=-0.40),
                     border=cc.TextBorder(width=12.0, alpha=0.65),
                 )
@@ -264,10 +282,11 @@ def export_draft(
             for cue in timeline.lyrics:
                 start = micros(cue.start_frame)
                 duration_us = micros(cue.end_frame) - start
+                text, _, scale = lyric_layout(cue.text, timeline.width, timeline.height)
                 lyric = cc.TextSegment(
-                    cue.text, cc.Timerange(start, duration_us),
-                    style=cc.TextStyle(size=10, align=1, bold=True, italic=True, color=lyric_color,
-                                       auto_wrapping=True, max_line_width=0.65),
+                    text, cc.Timerange(start, duration_us),
+                    style=cc.TextStyle(size=round(10 * scale, 2), align=1, bold=True, italic=True,
+                                       color=lyric_color, auto_wrapping=False, max_line_width=1.0),
                     clip_settings=cc.ClipSettings(transform_x=lyric_x, transform_y=lyric_y),
                     shadow=cc.TextShadow(alpha=0.85, diffuse=32.0, distance=3.0),
                 )

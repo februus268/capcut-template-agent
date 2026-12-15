@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel
 
 from src.schemas.state import LyricCue
@@ -39,6 +40,40 @@ def clean_lyric_text(text: str) -> str:
 
 def lyric_entry_frames(duration: int) -> int:
     return min(4, max(1, duration // 3)) if duration > 1 else 0
+
+
+def lyric_layout(text: str, width: int, height: int) -> tuple[str, ImageFont.FreeTypeFont, float]:
+    """Measure complete words for both preview and editable draft captions."""
+    size = max(9, round(width * 0.052))
+    limit = round(width * 0.65)
+
+    def load_font(px: int) -> ImageFont.FreeTypeFont:
+        if LYRIC_FONT.is_file():
+            font = ImageFont.truetype(LYRIC_FONT, px)
+            font.set_variation_by_axes([700])
+            return font
+        return ImageFont.load_default(size=px)
+
+    font = load_font(size)
+    lines: list[str] = []
+    line = ""
+    for word in text.split():
+        candidate = f"{line} {word}" if line else word
+        if line and font.getlength(candidate) > limit:
+            lines.append(line)
+            line = word
+        else:
+            line = candidate
+    wrapped = "\n".join([*lines, line])
+    with Image.new("L", (1, 1)) as probe:
+        left, top, right, bottom = ImageDraw.Draw(probe).multiline_textbbox(
+            (0, 0), wrapped, font=font, align="center",
+        )
+    line_width = max(right - left, *(font.getlength(row) for row in wrapped.split("\n")))
+    fit = min(1.0, limit / max(1, line_width), height * 0.11 / max(1, bottom - top))
+    if fit < 1:
+        font = load_font(max(1, int(size * fit)))
+    return wrapped, font, font.size / size
 
 
 class LyricFrameCue(BaseModel):
