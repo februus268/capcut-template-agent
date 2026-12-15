@@ -18,28 +18,37 @@ from src.tools.run_checkpoint import read_delivery
 from src.tools.studio_jobs import ROOT, StudioJobs, bundle_path, checkpoint, router_available
 
 STAGE_LABELS = (
-    ("trend_hunter", "Tìm trend", "Chọn âm thanh và lấy ngữ cảnh"),
-    ("beat_analyzer", "Phân tích nhịp", "Xác định đoạn cao trào và mốc cắt"),
-    ("director", "Lên kịch bản", "Chọn phong cách, cảnh và hiệu ứng"),
-    ("critic", "Rà soát", "Kiểm tra câu chữ và cấu trúc"),
-    ("asset_builder", "Dựng bản xem trước", "Tạo ảnh, nhạc và timeline"),
-    ("packager_delivery", "Đóng gói & gửi", "Tạo ZIP và xác nhận qua Telegram"),
+    ("trend_hunter", ("Tìm trend", "Find a trend"), ("Chọn âm thanh và lấy ngữ cảnh", "Select audio and gather context")),
+    ("beat_analyzer", ("Phân tích nhịp", "Analyze the beat"), ("Xác định đoạn cao trào và mốc cắt", "Find the peak section and cut points")),
+    ("director", ("Lên kịch bản", "Plan the edit"), ("Chọn phong cách, cảnh và hiệu ứng", "Choose the style, scenes and effects")),
+    ("critic", ("Rà soát", "Review"), ("Kiểm tra câu chữ và cấu trúc", "Check the wording and structure")),
+    ("asset_builder", ("Dựng bản xem trước", "Render the preview"), ("Tạo ảnh, nhạc và timeline", "Build images, audio and the timeline")),
+    ("packager_delivery", ("Đóng gói & gửi", "Package and deliver"), ("Tạo ZIP và xác nhận qua Telegram", "Create the ZIP and confirm Telegram delivery")),
 )
-TEMPLATE_TYPES = ("Mẫu thường", "Mẫu AI")
-NATIVE_AI_STATUS = (
-    "Chuẩn bị gói tác giả với một ảnh đầu vào và hai cảnh Before/After. "
-    "Bản After trong preview là ảnh minh họa. Việc nối slot với AI thực hiện trong CapCut."
-)
+SOURCES = {"auto": ("Tự động", "Auto"), "link": ("Dán link", "Paste a link")}
+TEMPLATE_TYPES = {"standard": ("Mẫu thường", "Standard template"), "capcut_ai": ("Mẫu AI", "AI template")}
+STYLES = {"trend": ("Theo xu hướng", "Trend-based"), "lyrics": ("Lời bài hát", "Lyrics")}
 SUGGESTIONS = {
-    "Photo dump": "Photo dump Sài Gòn sau mưa, nhịp nhanh, chữ chỉ ở cảnh đầu.",
-    "Biến hình": "Biến hình thành nhân vật cyberpunk ở cú drop, giữ gương mặt và dáng đứng.",
-    "Cắt theo beat": "Ghép ảnh theo tiếng trống, thêm whip và zoom ở nhịp nhấn.",
+    "photos": (("Photo dump", "Photo dump"), "Photo dump Sài Gòn sau mưa, nhịp nhanh, chữ chỉ ở cảnh đầu."),
+    "transform": (("Biến hình", "Transformation"), "Biến hình thành nhân vật cyberpunk ở cú drop, giữ gương mặt và dáng đứng."),
+    "beat": (("Cắt theo beat", "Beat cuts"), "Ghép ảnh theo tiếng trống, thêm whip và zoom ở nhịp nhấn."),
 }
-JOB_STATES = {"waiting": ("○", "Đang chờ"), "running": ("◉", "Đang chạy"),
-              "done": ("✓", "Hoàn tất"), "failed": ("!", "Có lỗi")}
+JOB_STATES = {"waiting": ("○", ("Đang chờ", "Waiting")), "running": ("◉", ("Đang chạy", "Running")),
+              "done": ("✓", ("Hoàn tất", "Done")), "failed": ("!", ("Có lỗi", "Failed"))}
+PHOTO_REASONS = {
+    "Mẫu lời bài hát": "Lyrics template",
+    "Showcase nhiều góc": "Multi-angle showcase",
+    "Photo dump hoặc recap": "Photo dump or recap",
+    "Ít ảnh, giữ cảnh lâu hơn": "Fewer photos, longer holds",
+    "Theo độ dài và nhịp nhạc": "Based on track length and rhythm",
+}
 
 st.set_page_config(page_title="Februus — Automated Template Studio", page_icon=":material/movie_edit:", layout="wide")
 st.html(ROOT / "src" / "studio.css")
+
+
+def tr(vi: str, en: str) -> str:
+    return en if st.session_state.get("lang") == "en" else vi
 
 
 @st.cache_resource
@@ -60,7 +69,7 @@ def connected() -> bool:
 @st.fragment(run_every="12s")
 def health() -> None:
     online = connected()
-    status = "Đã kết nối" if online else "Mất kết nối"
+    status = tr("Đã kết nối", "Connected") if online else tr("Mất kết nối", "Offline")
     st.html(f'<div class="router {"online" if online else "offline"}"><i></i>9router · {status}</div>')
 
 
@@ -68,7 +77,7 @@ def submit() -> None:
     from src.agents.trend_hunter import _validate_custom_url
 
     idea = st.session_state.get("idea", "").strip()
-    url = st.session_state.get("url", "").strip() if st.session_state.mode == "Dán link" else ""
+    url = st.session_state.get("url", "").strip() if st.session_state.mode == "link" else ""
     if not url and (match := re.search(r"https?://[^\s<>]+", idea)):
         url = match.group().rstrip(".,;!)]")
         idea = idea.replace(match.group(), "", 1).strip()
@@ -77,24 +86,27 @@ def submit() -> None:
             try:
                 _validate_custom_url(url)
             except ValueError:
-                raise ValueError("Dùng link đầy đủ của một video YouTube hoặc TikTok.") from None
-        elif st.session_state.mode == "Dán link":
-            raise ValueError("Dán link YouTube hoặc TikTok để bắt đầu.")
+                raise ValueError(tr("Dùng link đầy đủ của một video YouTube hoặc TikTok.",
+                                    "Use a full YouTube or TikTok video link.")) from None
+        elif st.session_state.mode == "link":
+            raise ValueError(tr("Dán link YouTube hoặc TikTok để bắt đầu.",
+                                "Paste a YouTube or TikTok link to begin."))
         request: AgentState = {"custom_url": url, "custom_idea": idea}
-        if st.session_state.template_kind == TEMPLATE_TYPES[1]:
+        if st.session_state.template_kind == "capcut_ai":
             request["template_kind"] = "capcut_ai"
         else:
             request["review_image_count"] = True
-        if request.get("review_image_count") and st.session_state.get("standard_style") == "Lời bài hát":
+        if request.get("review_image_count") and st.session_state.get("standard_style") == "lyrics":
             lyrics = st.session_state.get("lyrics_file")
             request["forced_archetype"] = "lyric_vibe"
             if lyrics is not None:
                 if not url:
-                    raise ValueError("Khi dùng tệp lời riêng, dán link đúng bản nhạc để giữ khớp thời gian.")
+                    raise ValueError(tr("Khi dùng tệp lời riêng, dán link đúng bản nhạc để giữ khớp thời gian.",
+                                        "Paste the link to the matching recording when supplying a lyrics file."))
                 request["lyric_cues"] = parse_lyrics(lyrics.name, lyrics.getvalue())
             else:
                 song = st.session_state.get("lyric_song", "").strip()
-                if not song and (match := re.fullmatch(r"(?:bài hát|bài)\s*[:–-]?\s+(.+)", idea, flags=re.I)):
+                if not song and (match := re.fullmatch(r"(?:bài hát|bài|song)\s*[:–-]?\s+(.+)", idea, flags=re.I)):
                     song = match[1].strip()
                 request.update(auto_lyrics=True, lyric_song=song)
         run = jobs().start(request)
@@ -103,7 +115,7 @@ def submit() -> None:
         return
     st.session_state.active_run = run
     st.session_state.input_error = ""
-    st.session_state.conversation = (idea or "Tìm mẫu theo xu hướng", url)
+    st.session_state.conversation = (idea, url)
     st.session_state.idea = ""
 
 
@@ -135,11 +147,12 @@ def render_storyboard(state: AgentState) -> None:
         tags = " ".join(escape(tag) for tag in blueprint.seo_hashtags)
         st.html(f'<div class="seo"><ul>{titles}</ul><p>{tags}</p></div>')
     else:
-        st.caption("Tiêu đề và hashtag sẽ hiện khi kịch bản có gợi ý SEO.")
+        st.caption(tr("Tiêu đề và hashtag sẽ hiện khi kịch bản có gợi ý SEO.",
+                      "Suggested titles and hashtags appear when the edit plan includes them."))
 
     st.html('<div class="section-heading"><h3>Storyboard</h3></div>')
     if not blueprint or not slots:
-        st.caption("Các cảnh sẽ hiện sau bước rà soát.")
+        st.caption(tr("Các cảnh sẽ hiện sau bước rà soát.", "Scenes appear after review."))
         return
     scenes = {scene.slot_index: scene for scene in blueprint.scenes}
     clip_start = slots[0].start_time
@@ -155,33 +168,38 @@ def render_storyboard(state: AgentState) -> None:
             f'<div><strong>{escape(scene.description)}</strong>{hook}</div>'
             f'<time>{start:.2f}–{end:.2f}s</time></li>'
         )
-    st.html(f'<ol class="storyboard" tabindex="0" aria-label="Các cảnh theo thứ tự">{"".join(rows)}</ol>')
+    label = tr("Các cảnh theo thứ tự", "Scenes in order")
+    st.html(f'<ol class="storyboard" tabindex="0" aria-label="{label}">{"".join(rows)}</ol>')
 
 
 def open_draft(archive: Path) -> None:
     from src.tools.capcut_draft import default_draft_root, import_capcut_bundle
 
     if os.name != "nt":
-        st.info("Mở thư mục draft cần CapCut Desktop trên máy Windows.")
+        st.info(tr("Mở thư mục draft cần CapCut Desktop trên máy Windows.",
+                   "Opening the draft folder requires CapCut Desktop on Windows."))
         return
     try:
         draft, registered = import_capcut_bundle(archive, default_draft_root(), launch=False)
         os.startfile(str(draft))
         if not registered:
-            st.info("Đã lưu draft. Đóng CapCut rồi bấm lại để thêm draft vào Projects.")
+            st.info(tr("Đã lưu draft. Đóng CapCut rồi bấm lại để thêm draft vào Projects.",
+                       "Draft saved. Close CapCut and click again to add it to Projects."))
     except (OSError, RuntimeError, ValueError, BadZipFile, KeyError, SubprocessError) as exc:
-        st.error(f"Chưa mở được draft. {exc}")
+        st.error(f"{tr('Chưa mở được draft.', 'Could not open the draft.')} {exc}")
 
 
 @st.fragment
 def import_draft_panel() -> None:
-    with st.expander("Nhập ZIP vào CapCut", icon=":material/file_upload:"):
+    with st.expander(tr("Nhập ZIP vào CapCut", "Import ZIP into CapCut"), icon=":material/file_upload:"):
         if os.name != "nt":
-            st.info("Mở Februus trên máy Windows có CapCut Desktop để nhập draft.")
+            st.info(tr("Mở Februus trên máy Windows có CapCut Desktop để nhập draft.",
+                       "Open Februus on a Windows PC with CapCut Desktop to import a draft."))
             return
-        st.caption("Chọn hoặc kéo thả ZIP từ Telegram. Đóng CapCut trước khi nhập để draft hiện trong Projects.")
-        upload = st.file_uploader("Tệp ZIP của Februus", type=["zip"], key="capcut_import_zip")
-        submitted = st.button("Nhập draft", key="import_draft", type="primary", width="stretch",
+        st.caption(tr("Chọn hoặc kéo thả ZIP từ Telegram. Đóng CapCut trước khi nhập để draft hiện trong Projects.",
+                      "Choose or drop the ZIP from Telegram. Close CapCut before importing so the draft appears in Projects."))
+        upload = st.file_uploader(tr("Tệp ZIP của Februus", "Februus ZIP file"), type=["zip"], key="capcut_import_zip")
+        submitted = st.button(tr("Nhập draft", "Import draft"), key="import_draft", type="primary", width="stretch",
                               disabled=upload is None)
         if not submitted or upload is None:
             return
@@ -189,21 +207,24 @@ def import_draft_panel() -> None:
         from src.tools.capcut_draft import default_draft_root, import_capcut_bundle
 
         try:
-            with st.spinner("Đang nhập draft vào CapCut…"), TemporaryDirectory(prefix="februus-import-") as folder:
+            with st.spinner(tr("Đang nhập draft vào CapCut…", "Importing draft into CapCut…")), TemporaryDirectory(prefix="februus-import-") as folder:
                 bundle = Path(folder) / "bundle.zip"
                 upload.seek(0)
                 with bundle.open("wb") as destination:
                     copyfileobj(upload, destination)
                 _, registered = import_capcut_bundle(bundle, default_draft_root())
         except BadZipFile:
-            st.error("Tệp ZIP bị lỗi. Hãy tải lại gói ZIP từ Telegram.")
+            st.error(tr("Tệp ZIP bị lỗi. Hãy tải lại gói ZIP từ Telegram.",
+                        "The ZIP is invalid. Download a fresh copy from Telegram."))
         except (OSError, RuntimeError, ValueError, KeyError, SubprocessError) as exc:
-            st.error(f"Chưa nhập được draft. {exc}")
+            st.error(f"{tr('Chưa nhập được draft.', 'Could not import the draft.')} {exc}")
         else:
             if registered:
-                st.success("Đã thêm draft vào CapCut Desktop → Projects.")
+                st.success(tr("Đã thêm draft vào CapCut Desktop → Projects.",
+                              "Draft added to CapCut Desktop → Projects."))
             else:
-                st.warning("Đã lưu draft. Đóng CapCut rồi bấm Nhập draft lại để thêm vào Projects.")
+                st.warning(tr("Đã lưu draft. Đóng CapCut rồi bấm Nhập draft lại để thêm vào Projects.",
+                              "Draft saved. Close CapCut and click Import draft again to add it to Projects."))
 
 
 def review_photo_slots(directory: Path, state: AgentState, *, running: bool) -> None:
@@ -211,23 +232,26 @@ def review_photo_slots(directory: Path, state: AgentState, *, running: bool) -> 
 
     suggested, reason = suggest_image_count(state)
     theme = state.get("theme", "")
-    with st.container(border=True, gap="small"):
-        st.subheader("Duyệt số ảnh")
+    with st.container(key="photo_review", gap="small"):
+        st.subheader(tr("Duyệt số ảnh", "Review photo count"))
         if theme:
             st.text(theme)
         if state.get("auto_lyrics") and (track := state.get("trend_track")):
-            st.caption("Đã lấy lời có mốc từ bản nhạc đã chọn.")
+            st.caption(tr("Đã lấy lời có mốc từ bản nhạc đã chọn.", "Timed lyrics loaded from the selected recording."))
             st.text(track.title)
         count = st.selectbox(
-            "Số ảnh", [0, *range(2, len(state["slots"]) + 1)],
-            format_func=lambda option: f"Tự động · {suggested} ảnh" if option == 0 else f"{option} ảnh",
+            tr("Số ảnh", "Photo count"), [0, *range(2, len(state["slots"]) + 1)],
+            format_func=lambda option: (tr(f"Tự động · {suggested} ảnh", f"Auto · {suggested} photos")
+                                        if option == 0 else tr(f"{option} ảnh", f"{option} photos")),
             key=f"photo-count-{directory.name}", disabled=running, required=True,
         )
-        st.caption(f"{count or suggested} ô thay ảnh · {reason if not count else 'Số ảnh bạn chọn'}")
-        if st.button("Xác nhận và dựng", key=f"approve-photos-{directory.name}", type="primary",
+        detail = tr(reason, PHOTO_REASONS.get(reason, reason)) if not count else tr("Số ảnh bạn chọn", "Your photo count")
+        photo_count = count or suggested
+        st.caption(tr(f"{photo_count} ô thay ảnh · {detail}", f"{photo_count} replaceable slots · {detail}"))
+        if st.button(tr("Xác nhận và dựng", "Confirm and render"), key=f"approve-photos-{directory.name}", type="primary",
                      width="stretch", disabled=running):
             try:
-                jobs().start(directory=directory, approve_image_count=count or suggested)
+                jobs().start(directory=directory, approve_image_count=photo_count)
                 st.rerun(scope="fragment")
             except (OSError, RuntimeError, ValueError) as exc:
                 st.error(str(exc))
@@ -240,28 +264,59 @@ def production() -> None:
     state: AgentState = checkpoint(directory) if directory else {}
     receipt = read_delivery(directory) if directory else None
     complete = bool(receipt and receipt["message_id"] is not None)
+    review_pending = bool(state.get("review_image_count") and state.get("slots")
+                          and not state.get("approved_image_count"))
+    stage_states = job.stages if job else {}
+    statuses = ["done" if complete else stage_states.get(stage, "waiting") for stage, _, _ in STAGE_LABELS]
+    finished = statuses.count("done")
+    running = bool(job and job.running)
+    if complete:
+        phase, summary = "complete", tr("Đã gửi ZIP qua Telegram", "ZIP sent to Telegram")
+    elif job and job.error:
+        phase, summary = "failed", tr("Lượt chạy cần xử lý", "Run needs attention")
+    elif review_pending and not running:
+        phase, summary = "review", tr("Chờ bạn duyệt số ảnh", "Awaiting photo count approval")
+    elif running:
+        phase, summary = "running", tr("Đang tạo mẫu", "Creating the template")
+    else:
+        phase = "waiting"
+        summary = tr("Sẵn sàng tạo mẫu", "Ready to create") if directory is None else tr("Đang chờ tiếp tục", "Waiting to resume")
+    signature = (directory, phase, tuple(statuses))
+    changed = st.session_state.get("pipeline_signature") != signature
+    st.session_state.pipeline_signature = signature
+    entrance = " phase-enter" if changed else ""
     with st.container(key="production", gap="medium"):
-        st.html('<div class="panel-heading"><h2>Tiến trình tạo mẫu</h2></div>')
+        st.html(f'<div class="panel-heading"><h2>{tr("Tiến trình tạo mẫu", "Template progress")}</h2></div>')
+        segments = "".join(f'<i class="{status}"></i>' for status in statuses)
+        progress = f"{finished}/{len(statuses)} {tr('bước', 'steps')}"
+        st.html(
+            f'<div class="pipeline-status {phase}{entrance}">'
+            f'<div class="pipeline-meta" role="status"><strong>{summary}</strong>'
+            f'<span>{progress}</span></div>'
+            f'<div class="pipeline-meter" aria-hidden="true">{segments}</div></div>'
+        )
         rows: list[str] = []
-        for stage, label, description in STAGE_LABELS:
-            status = job.stages.get(stage, "waiting") if job else "waiting"
+        for (_, label, description), status in zip(STAGE_LABELS, statuses, strict=True):
             icon, status_text = JOB_STATES[status]
-            rows.append(f'<li class="stage {status}"><b class="stage-icon" aria-hidden="true">{icon}</b>'
-                        f'<div><strong>{label}</strong><small>{description}</small></div><span>{status_text}</span></li>')
-        st.html(f'<ol class="stepper" aria-label="Các bước tạo mẫu">{"".join(rows)}</ol>')
+            active = entrance if status == "running" else ""
+            detail = f"<small>{tr(*description)}</small>" if status == "running" else ""
+            rows.append(f'<li class="stage {status}{active}"><b class="stage-icon" aria-hidden="true">{icon}</b>'
+                        f'<div><strong>{tr(*label)}</strong>{detail}</div><span>{tr(*status_text)}</span></li>')
+        steps_label = tr("Các bước tạo mẫu", "Template creation steps")
+        st.html(f'<ol class="stepper" aria-label="{steps_label}">{"".join(rows)}</ol>')
         if job and job.error:
             st.error(job.error)
-        if directory and state.get("review_image_count") and state.get("slots") and not state.get("approved_image_count"):
-            review_photo_slots(directory, state, running=bool(job and job.running))
+        if directory and review_pending:
+            review_photo_slots(directory, state, running=running)
         elif job and not job.running and not complete and (job.error or state):
-            if st.button("Thử lại từ bước lỗi", icon=":material/refresh:", key="retry", type="primary"):
+            if st.button(tr("Thử lại từ bước lỗi", "Retry from failed step"), icon=":material/refresh:", key="retry", type="primary"):
                 try:
                     jobs().start(directory=directory)
                     st.rerun()
                 except (OSError, RuntimeError, ValueError) as exc:
                     st.error(str(exc))
         if count := state.get("approved_image_count"):
-            st.caption(f"Đã xác nhận {count} ô thay ảnh.")
+            st.caption(tr(f"Đã xác nhận {count} ô thay ảnh.", f"Confirmed {count} replaceable slots."))
         render_storyboard(state)
 
 
@@ -278,14 +333,16 @@ def render_monitor(archive: Path | None, revision: int, asset_dir: Path | None, 
             if local and local.is_file():
                 media = local.read_bytes()
     except (OSError, BadZipFile, ValueError) as exc:
-        st.warning(f"Chưa đọc được bản xem trước. {exc}")
+        st.warning(f"{tr('Chưa đọc được bản xem trước.', 'Could not read the preview.')} {exc}")
     with st.container(key="monitor_frame", gap=None):
         if media and video:
-            st.video(media, width="stretch", alt="Bản dựng theo nhạc của mẫu CapCut đang chọn")
+            st.video(media, width="stretch",
+                     alt=tr("Bản dựng theo nhạc của mẫu CapCut đang chọn", "Preview of the selected CapCut template with audio"))
         elif media:
-            st.image(media, width="stretch", alt="Cảnh đầu tiên của mẫu CapCut đang chọn")
+            st.image(media, width="stretch",
+                     alt=tr("Cảnh đầu tiên của mẫu CapCut đang chọn", "First scene of the selected CapCut template"))
         else:
-            label = "Chưa có video" if video else "Chưa có ảnh"
+            label = tr("Chưa có video", "No video yet") if video else tr("Chưa có ảnh", "No image yet")
             st.html(f'<div class="preview-empty"><span>{label}</span></div>')
 
 
@@ -298,11 +355,11 @@ def monitor() -> None:
     archive = bundle_path(directory) if directory else None
     asset_dir = state.get("asset_dir")
     with st.container(key="preview", gap="medium"):
-        st.html('<div class="panel-heading"><h2>Bản xem trước</h2><span>9:16</span></div>')
+        st.html(f'<div class="panel-heading"><h2>{tr("Bản xem trước", "Preview")}</h2><span>9:16</span></div>')
         if theme := state.get("theme"):
             st.html(f'<p class="sample-title">{escape(theme)}</p>')
         if state.get("template_kind") == "capcut_ai":
-            st.caption("Gói soạn Mẫu AI · Preview minh họa")
+            st.caption(tr("Gói soạn Mẫu AI · Preview minh họa", "AI template authoring kit · Illustrative preview"))
         xml: bytes | None = None
         archive_data = b""
         revision = 0
@@ -316,31 +373,37 @@ def monitor() -> None:
                 if xml_path.is_file():
                     xml = xml_path.read_bytes()
         except (OSError, BadZipFile, ValueError) as exc:
-            st.warning(f"Chưa đọc được tệp xuất. {exc}")
-        video_tab, image_tab = st.tabs(("Video", "Ảnh"), key="media_type", on_change="rerun")
+            st.warning(f"{tr('Chưa đọc được tệp xuất.', 'Could not read the export.')} {exc}")
+        first, second = st.columns(2, gap="small")
+        first.download_button(tr("Tải .fcpxml", "Download .fcpxml"), data=xml or b"", file_name=FCPXML_NAME,
+                              key="download_fcpxml",
+                              disabled=not xml, mime="application/xml", on_click="ignore", width="stretch")
+        second.download_button(tr("Tải .zip", "Download .zip"), data=archive_data, key="download_zip",
+                               file_name=archive.name if archive else "capcut.zip", disabled=not archive_data,
+                               mime="application/zip", on_click="ignore", width="stretch", type="primary")
+        video_tab, image_tab = st.tabs(("Video", tr("Ảnh", "Image")), key="media_type", on_change="rerun")
         if video_tab.open:
             with video_tab:
                 render_monitor(archive, revision, asset_dir, video=True)
         if image_tab.open:
             with image_tab:
                 render_monitor(archive, revision, asset_dir, video=False)
-        first, second = st.columns(2, gap="small")
-        first.download_button("Tải .fcpxml", data=xml or b"", file_name=FCPXML_NAME,
-                              disabled=not xml, mime="application/xml", on_click="ignore", width="stretch")
-        second.download_button("Tải .zip", data=archive_data,
-                               file_name=archive.name if archive else "capcut.zip", disabled=not archive_data,
-                               mime="application/zip", on_click="ignore", width="stretch", type="primary")
-        if archive and st.button("Mở thư mục Draft", icon=":material/folder_open:", width="stretch"):
+        if archive and st.button(tr("Mở thư mục Draft", "Open draft folder"), key="open_draft",
+                                 icon=":material/folder_open:", width="stretch"):
             open_draft(archive)
         if message_id is not None:
-            st.caption(f"Telegram đã nhận · Tin nhắn #{message_id}")
+            st.caption(tr(f"Telegram đã nhận · Tin nhắn #{message_id}", f"Delivered to Telegram · Message #{message_id}"))
 
 
 with st.container(key="studio_header"):
-    heading, connection = st.columns([4, 1.35], vertical_alignment="center")
+    heading, connection, preferences = st.columns([4, 1.35, .8], vertical_alignment="center")
+    with preferences:
+        st.selectbox("Ngôn ngữ / Language", ("vi", "en"), format_func=str.upper,
+                     key="lang", label_visibility="collapsed", bind="query-params")
     with heading:
+        subtitle = tr("KHÔNG GIAN SÁNG TẠO", "CREATOR WORKSPACE")
         st.html('<div class="studio-brand"><span class="brand-mark" aria-hidden="true">F</span>'
-                '<div><h1>Februus</h1><p>CREATOR WORKSPACE</p></div></div>')
+                f'<div><h1>Februus</h1><p>{subtitle}</p></div></div>')
     with connection:
         health()
 
@@ -351,39 +414,54 @@ if "active_run" not in st.session_state and saved_runs:
 with st.container(key="studio_grid"):
     left, center, right = st.columns([1.1, 1.5, 1.1], gap="medium")
     with left, st.container(key="brief", gap="medium"):
-        st.html('<div class="panel-heading"><h2>Cấu hình mẫu</h2></div>')
-        st.segmented_control("Nguồn âm thanh", ("Tự động", "Dán link"), default="Tự động", key="mode", required=True)
-        if st.session_state.mode == "Dán link":
-            st.text_input("Link YouTube hoặc TikTok", key="url", placeholder="https://…")
-        template_kind = st.selectbox("Thể loại mẫu", TEMPLATE_TYPES, key="template_kind")
-        native_ai = template_kind == TEMPLATE_TYPES[1]
+        st.html(f'<div class="panel-heading"><h2>{tr("Cấu hình mẫu", "Template settings")}</h2></div>')
+        source = st.segmented_control(tr("Nguồn âm thanh", "Audio source"), SOURCES, default="auto",
+                                      format_func=lambda option: tr(*SOURCES[option]), key="mode", required=True)
+        if source == "link":
+            st.text_input(tr("Link YouTube hoặc TikTok", "YouTube or TikTok link"), key="url", placeholder="https://…")
+        template_kind = st.selectbox(tr("Thể loại mẫu", "Template type"), TEMPLATE_TYPES, key="template_kind",
+                                     format_func=lambda option: tr(*TEMPLATE_TYPES[option]))
+        native_ai = template_kind == "capcut_ai"
         if native_ai:
-            st.info(NATIVE_AI_STATUS)
+            st.info(tr(
+                "Chuẩn bị gói tác giả với một ảnh đầu vào và hai cảnh Before/After. "
+                "Bản After trong preview là ảnh minh họa. Việc nối slot với AI thực hiện trong CapCut.",
+                "Prepare an authoring kit with one input photo and two Before/After scenes. "
+                "The After frame illustrates the result. Link the replaceable slot to AI in CapCut.",
+            ))
         else:
-            style = st.selectbox("Kiểu mẫu thường", ("Theo xu hướng", "Lời bài hát"), key="standard_style")
-            if style == "Lời bài hát":
-                if st.session_state.mode == "Tự động":
-                    st.text_input("Tên bài hát (tuỳ chọn)", key="lyric_song", placeholder="Gái Tây Gốc Việt")
-                st.caption("Februus tự tìm lời tiếng Việt có mốc từ video. Có thể tải tệp riêng khi đã dán link.")
-                if st.session_state.mode == "Dán link":
-                    st.file_uploader("Tệp lời LRC hoặc SRT (tuỳ chọn)", type=["lrc", "srt"], key="lyrics_file")
+            style = st.selectbox(tr("Kiểu mẫu thường", "Standard template style"), STYLES, key="standard_style",
+                                 format_func=lambda option: tr(*STYLES[option]))
+            if style == "lyrics":
+                if source == "auto":
+                    st.text_input(tr("Tên bài hát (tuỳ chọn)", "Song title (optional)"),
+                                  key="lyric_song", placeholder="Gái Tây Gốc Việt")
+                st.caption(tr("Februus tự tìm lời tiếng Việt có mốc từ video. Có thể tải tệp riêng khi đã dán link.",
+                              "Februus can find timed Vietnamese lyrics for the video. Paste a link to use your own file."))
+                if source == "link":
+                    st.file_uploader(tr("Tệp lời LRC hoặc SRT (tuỳ chọn)", "LRC or SRT lyrics file (optional)"),
+                                     type=["lrc", "srt"], key="lyrics_file")
         if conversation := st.session_state.get("conversation"):
             with st.chat_message("user", avatar=":material/person:"):
-                st.text(conversation[0])
+                st.text(conversation[0] or tr("Tìm mẫu theo xu hướng", "Find a trending template"))
                 if conversation[1]:
                     st.caption(conversation[1])
-        st.text_area("Ý tưởng cho mẫu", placeholder="Ví dụ: Ảnh chill đêm Sài Gòn, chuyển cảnh theo nhạc…",
+        st.text_area(tr("Ý tưởng cho mẫu", "Template idea"),
+                     placeholder=tr("Ví dụ: Ảnh chill đêm Sài Gòn, chuyển cảnh theo nhạc…",
+                                    "Example: A chill Saigon night photo dump with cuts synced to the beat…"),
                      height=120, key="idea")
         with st.container(key="prompt_chips", horizontal=True, gap="xsmall"):
-            for label, prompt in SUGGESTIONS.items():
-                st.button(label, key=f"chip-{label}", on_click=lambda value=prompt: st.session_state.update(idea=value))
+            for name, (label, prompt) in SUGGESTIONS.items():
+                st.button(tr(*label), key=f"chip-{name}", on_click=lambda value=prompt: st.session_state.update(idea=value))
         if not native_ai:
-            st.caption("Số ảnh · Tự động theo chủ đề và nhịp nhạc. Có thể chỉnh sau khi phân tích.")
-        st.button("Chuẩn bị mẫu AI" if native_ai else "Phân tích & đề xuất", type="primary",
+            st.caption(tr("Số ảnh · Tự động theo chủ đề và nhịp nhạc. Có thể chỉnh sau khi phân tích.",
+                          "Photo count follows the theme and beat. You can adjust it after analysis."))
+        action = tr("Chuẩn bị mẫu AI", "Prepare AI template") if native_ai else tr("Phân tích & đề xuất", "Analyze and suggest")
+        st.button(action, key="submit_template", type="primary",
                   icon=":material/play_arrow:", on_click=submit, width="stretch")
         if error := st.session_state.get("input_error"):
             st.error(error)
-        with st.expander("Lượt chạy đã lưu"):
+        with st.expander(tr("Lượt chạy đã lưu", "Saved runs"), key="saved_runs"):
             if saved_runs:
                 height = 250 if len(saved_runs) > 5 else "content"
                 with st.container(height=height, border=False, gap="xsmall"):
@@ -392,9 +470,9 @@ with st.container(key="studio_grid"):
                         st.button(label, key=f"history-{directory.name}", on_click=select_run, args=(directory,),
                                   disabled=directory == st.session_state.active_run, width="stretch")
             else:
-                st.caption("Chưa có lượt chạy đã lưu.")
+                st.caption(tr("Chưa có lượt chạy đã lưu.", "No saved runs yet."))
     with center:
         production()
     with right:
-        import_draft_panel()
         monitor()
+        import_draft_panel()

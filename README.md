@@ -149,6 +149,8 @@ Set `OPENAI_FALLBACK_MODELS` to comma-separated chat model IDs from your 9router
 
 On Windows, start `run_ui.bat` to open Februus. Choose **Tự động** for automatic discovery or **Dán link** to use a specific recording. Add an optional creative brief and select a template mode in the left pane.
 
+Use **VI / EN** in the header to switch the workspace language. Vietnamese is the default, and the English UI can be opened directly with `?lang=EN`. Generated Vietnamese hooks, lyrics, and SEO copy keep their original language. Open **⋮** to choose **System**, **Light**, or **Dark**. Februus follows the system appearance by default.
+
 The center shows live LangGraph progress, CapCut SEO suggestions, and the timed storyboard. The right pane has a 9:16 monitor, FCPXML and ZIP downloads, the Telegram receipt, and the CapCut draft folder action. Use **Lượt chạy đã lưu** and **Thử lại từ bước lỗi** to resume a checkpoint.
 
 For **Mẫu thường → Lời bài hát**, enter the song name under **Tự động** or paste the exact recording under **Dán link**. If the recording has no readable Vietnamese timed captions, use another upload or attach a UTF-8 `.lrc` or `.srt` in link mode. The ZIP includes `lyrics.srt`, rebased to the excerpt, and imports as an editable CapCut lyrics layer.
@@ -157,7 +159,7 @@ For **Mẫu thường**, click **Phân tích & đề xuất** to choose the audi
 
 For **Mẫu AI**, click **Chuẩn bị mẫu AI**. The bundle includes a sample photo, a matched After image, and a beat-aligned timeline. Use the handoff to bind the photo slot to CapCut's AI action and test regeneration with a second photo once authoring access is available.
 
-To import a ZIP downloaded from Telegram, open **Nhập ZIP vào CapCut** above the preview, select or drop the ZIP, and click **Nhập draft**. Close CapCut before importing so the draft can be registered under **Projects**. If it was open, close it and click **Nhập draft** again with the same ZIP to finish registration. The web importer and Windows launcher use the same draft pipeline and reuse an existing draft for the same ZIP.
+To import a ZIP downloaded from Telegram, open **Nhập ZIP vào CapCut** below the preview, select or drop the ZIP, and click **Nhập draft**. Close CapCut before importing so the draft can be registered under **Projects**. If it was open, close it and click **Nhập draft** again with the same ZIP to finish registration. The web importer and Windows launcher use the same draft pipeline and reuse an existing draft for the same ZIP.
 
 Install dependencies with `python -m pip install -r requirements.txt`. The draft actions on Windows also use `requirements-capcut.txt` and an initialized CapCut project library. The studio binds to loopback on the local PC.
 

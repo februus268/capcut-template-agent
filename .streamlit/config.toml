@@ -4,12 +4,23 @@ address = "127.0.0.1"
 [browser]
 gatherUsageStats = false
 
+[client]
+toolbarMode = "viewer"
+
 [theme]
-base = "dark"
 baseFontSize = 16
+showWidgetBorder = true
+
+[theme.light]
+primaryColor = "#A65309"
+backgroundColor = "#F4F3F0"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#22252B"
+borderColor = "#D7D6D1"
+
+[theme.dark]
 primaryColor = "#F59E0B"
 backgroundColor = "#0D0F12"
 secondaryBackgroundColor = "#14171C"
 textColor = "#F3F4F6"
 borderColor = "#232730"
-showWidgetBorder = true
