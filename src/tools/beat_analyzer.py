@@ -234,7 +234,7 @@ def beat_analyzer_node(state: AgentState) -> BeatAnalysisUpdate:
         onset_envelope = librosa.onset.onset_strength(S=spectrum, sr=sample_rate, hop_length=hop_length)
         bass_envelope = librosa.onset.onset_strength(S=spectrum[:bass_bands], sr=sample_rate, hop_length=hop_length)
         tempo, beat_frames = librosa.beat.beat_track(
-            onset_envelope=onset_envelope, sr=sample_rate, hop_length=hop_length
+            onset_envelope=onset_envelope, sr=sample_rate, hop_length=hop_length, trim=False
         )
         if beat_frames.size >= 2:
             bpm = float(np.asarray(tempo).item())
@@ -269,6 +269,8 @@ def beat_analyzer_node(state: AgentState) -> BeatAnalysisUpdate:
         "beat_drop_timestamps": [(first + point) / sample_rate for point in drop_samples],
         "main_drop_timestamp": (first + main_drop) / sample_rate if main_drop is not None else None,
         "strong_beat_timestamps": [(first + point) / sample_rate for point in strong_samples],
+        "beat_grid_timestamps": [(first + int(frame) * hop_length) / sample_rate
+                                 for frame in beat_frames if int(frame) * hop_length < samples.size],
         "cut_timestamps": [(first + point) / sample_rate for point in cut_samples],
         "slots": slots,
     }

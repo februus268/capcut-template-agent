@@ -25,6 +25,7 @@ class StudioJob:
     stages: dict[str, str] = field(default_factory=dict)
     running: bool = False
     error: str = ""
+    draft_path: Path | None = None
 
 
 def router_available() -> bool:
@@ -89,20 +90,30 @@ class StudioJobs:
     def start(
         self, request: AgentState | None = None, *, directory: Path | None = None,
         approve_image_count: int | None = None,
+        approve_music: bool = False,
+        lyric_upload: tuple[str, memoryview] | None = None,
     ) -> Path:
         with self._lock:
             if any(job.running for job in self._jobs.values()):
                 raise RuntimeError("Một lượt đang chạy. Chờ lượt đó kết thúc.")
             if directory is None:
                 directory = new_run_directory(OUTPUT)
+            if lyric_upload is not None:
+                suffix, data = lyric_upload
+                if suffix not in {".mp4", ".mov"} or not data:
+                    raise ValueError("Chọn một video nền MP4 hoặc MOV.")
+                source = directory / f"lyric-source{suffix}"
+                source.write_bytes(data)
+                request = {**(request or {}), "lyric_background_source": source}
             previous = self._jobs.get(directory)
             job = StudioJob(directory, request or (previous.request if previous else {}),
                             self._saved_stages(directory), running=True)
             self._jobs[directory] = job
-        Thread(target=self._run, args=(job, approve_image_count), daemon=True, name=f"studio-{directory.name}").start()
+        Thread(target=self._run, args=(job, approve_image_count, approve_music), daemon=True,
+               name=f"studio-{directory.name}").start()
         return directory
 
-    def _run(self, job: StudioJob, approve_image_count: int | None) -> None:
+    def _run(self, job: StudioJob, approve_image_count: int | None, approve_music: bool = False) -> None:
         def stage(name: str, status: str) -> None:
             with self._lock:
                 job.stages[name] = status
@@ -111,10 +122,23 @@ class StudioJobs:
             from src.graph.workflow import run_workflow
 
             load_dotenv(ROOT / ".env")
-            run_workflow(
+            result = run_workflow(
                 {**job.request, "run_dir": job.directory, "open_capcut_after_delivery": True},
-                on_stage=stage, approve_image_count=approve_image_count,
+                on_stage=stage, approve_image_count=approve_image_count, approve_music=approve_music,
             )
+            if (os.name == "nt" and result.get("template_kind") == "capcut_ai"
+                    and result.get("telegram_message_id") is not None):
+                from src.tools.capcut_draft import open_delivered_bundle
+
+                bundle = result.get("capcut_import_zip")
+                if bundle is None:
+                    raise RuntimeError("Đã gửi Telegram. Tải ZIP từ Telegram để nhập draft CapCut.")
+                try:
+                    draft = open_delivered_bundle(bundle)
+                except Exception as exc:
+                    raise RuntimeError(f"Đã gửi Telegram. Chưa mở được draft CapCut. {exc}") from exc
+                with self._lock:
+                    job.draft_path = draft
         except Exception as exc:
             with self._lock:
                 error = str(exc)

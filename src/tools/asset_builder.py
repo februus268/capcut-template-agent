@@ -14,6 +14,7 @@ from math import ceil, floor, isclose
 from pathlib import Path
 from random import randrange
 from shutil import copyfile, rmtree
+from subprocess import CalledProcessError, TimeoutExpired, run
 from tempfile import TemporaryDirectory, mkdtemp
 from unicodedata import combining, normalize
 from urllib.parse import quote
@@ -22,6 +23,7 @@ import numpy as np
 import requests
 import soundfile as sf
 from dotenv import load_dotenv
+from imageio_ffmpeg import get_ffmpeg_exe
 from openai import APIStatusError, OpenAI, OpenAIError
 from openai.types import ImagesResponse
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -30,10 +32,10 @@ from src.schemas.state import (
     MOTION_ARCHETYPES, AgentState, AssetBuildUpdate, BeatSlot, SceneBlueprint, TemplateArchetype, TemplateBlueprint,
 )
 from src.tools.audio_excerpt import fade_excerpt_edges
-from src.tools.capcut_ai import AI_HANDOFF_NAME, write_ai_handoff
+from src.tools.capcut_ai import AI_HANDOFF_NAME, choose_capcut_ai_media, write_ai_handoff
 from src.tools.lyrics import LYRICS_NAME, write_lyrics_srt
 from src.tools.preview_video import render_preview
-from src.tools.timeline import Timeline, build_timeline
+from src.tools.timeline import FPS, LYRIC_BACKGROUND_NAME, Timeline, build_timeline
 from src.tools.visual_quality import check_image, image_signature, review_composition
 
 logger = logging.getLogger(__name__)
@@ -548,13 +550,18 @@ def _write_guide(
               "pull_back": "Thu zoom", "snap_pan": "Lắc ngang theo nhịp", "lift": "Nâng khung"}
     for slot in timeline.slots:
         transition = labels.get(slot.transition, slot.transition)
+        motion = labels.get(slot.motion, slot.motion)
+        if slot.beat_motion_frames:
+            moments = ", ".join(f"{(slot.start_frame + point) / timeline.fps:.2f}s"
+                                for point in slot.beat_motion_frames)
+            motion += f" · Nhấn beat tại {moments}"
         if slot.transition == "flash" and slot.motion == "beat_pump":
             transition += " 0,08 giây"
         lines.append(
             f"| {slot.index} | `{slot.image}` | {slot.start_frame} | {slot.end_frame} | "
             f"{slot.start_frame / timeline.fps:.3f} | {(slot.end_frame - slot.start_frame) / timeline.fps:.3f} | "
             f"{_markdown_text(slot.text_hook_vi)} | {transition} ({slot.transition_frames} frame) | "
-            f"{labels.get(slot.motion, slot.motion)} |"
+            f"{motion} |"
         )
 
     lines.extend(("", "## Gợi ý hình ảnh"))
@@ -568,6 +575,28 @@ def _write_guide(
             f"**Prompt ảnh** — {_markdown_text(scene.visual_prompt)}",
         ))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def prepare_lyric_background(source: Path, asset_dir: Path, frames: int) -> Path:
+    """Normalize an uploaded clip into one silent, replaceable video file."""
+    if source.suffix.lower() not in {".mp4", ".mov"} or not source.is_file():
+        raise ValueError("Chọn một video nền MP4 hoặc MOV.")
+    destination = asset_dir / LYRIC_BACKGROUND_NAME
+    if destination.is_file():
+        return destination
+    with TemporaryDirectory(dir=asset_dir, prefix=".lyric-video-") as temp:
+        staged = Path(temp) / destination.name
+        try:
+            run([get_ffmpeg_exe(), "-nostdin", "-v", "error", "-stream_loop", "-1", "-i", str(source),
+                 "-map", "0:V:0", "-an", "-vf",
+                 f"fps={FPS},scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1",
+                 "-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+                 "-crf", "23", "-maxrate", "3M", "-bufsize", "6M", "-movflags", "+faststart", str(staged)],
+                check=True, timeout=240, capture_output=True)
+        except (CalledProcessError, TimeoutExpired) as exc:
+            raise ValueError("Không thể đọc hoặc chuẩn hóa video nền. Hãy chọn một MP4 hoặc MOV phát được.") from exc
+        staged.replace(destination)
+    return destination
 
 
 def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
@@ -598,7 +627,7 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
     output_dir.mkdir(parents=True, exist_ok=True)
     asset_dir = state.get("asset_dir") or Path(mkdtemp(dir=output_dir, prefix="capcut_"))
     asset_dir.mkdir(parents=True, exist_ok=True)
-    logger.info("Building %d slot images in %s", len(slots), asset_dir)
+    logger.info("Building assets for %d slots in %s", len(slots), asset_dir)
     try:
         audio_path = _prepare_audio(
             audio_source, asset_dir, slots[0].start_time, slots[-1].end_time
@@ -608,6 +637,16 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         clean_dir = asset_dir / "clean_bg"
         clean_dir.mkdir(exist_ok=True)
         clean_paths = [clean_dir / path.with_suffix(".jpg").name for path in image_paths]
+        timeline = build_timeline(slots, blueprint, audio_path.name, state)
+        lyric_source = state.get("lyric_background_source")
+        if lyric_source is not None:
+            background = prepare_lyric_background(lyric_source, asset_dir, timeline.slots[-1].end_frame)
+            from moviepy import VideoFileClip
+
+            with VideoFileClip(str(background), audio=False) as clip:
+                with Image.fromarray(clip.get_frame(min(1.0, clip.duration / 2))) as frame:
+                    frame.save(image_paths[0])
+                    frame.save(clean_paths[0], quality=91)
         font = (_load_overlay_font(blueprint.archetype)
                 if any(scene.text_hook_vi.strip() for scene in blueprint.scenes) else None)
         load_dotenv(DEFAULT_OUTPUT_DIR.parent / ".env")
@@ -627,7 +666,7 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
                 if hook and _hook_layout(hook, font, int(blueprint.archetype == "lyric_vibe")) is None:
                     raise ValueError(f"Text does not fit in the safe area for slot {scene.slot_index}.")
         with (
-            (_create_image_client() or nullcontext()) as image_client,
+            (nullcontext() if lyric_source else _create_image_client() or nullcontext()) as image_client,
             Image.radial_gradient("L").resize(SLOT_SIZE).point(
                 lambda tone: 36 + 73 * tone // 255
             ) as vignette,
@@ -668,8 +707,8 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
                     generated = True
                 with Image.open(clean_path) as finished:
                     previous.append(image_signature(finished))
-        logger.info("Rendered %d AI backgrounds.", len(slots))
-        timeline = build_timeline(slots, blueprint, audio_path.name, state)
+        if lyric_source is None:
+            logger.info("Rendered %d AI backgrounds.", len(slots))
         manifest_path = asset_dir / "timeline.json"
         manifest = timeline.model_dump_json(indent=2) + "\n"
         preview_path = asset_dir / "preview_video.mp4"
@@ -685,6 +724,11 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         write_fcpxml(fcpxml_path, timeline)
         guide_path = asset_dir / "timeline_guide.md"
         _write_guide(guide_path, timeline, blueprint)
+        if timeline.background_video:
+            with guide_path.open("a", encoding="utf-8") as guide:
+                guide.write("\n## Mẫu lyric một clip\n\n"
+                            "Thay clip trên lớp Video nền. Nhạc, lời và lớp mở sáng nằm riêng. "
+                            f"Nguồn video trong ZIP là `{LYRIC_BACKGROUND_NAME}`.\n")
         if timeline.lyrics:
             write_lyrics_srt(asset_dir / LYRICS_NAME, timeline.lyrics, timeline.fps)
             with guide_path.open("a", encoding="utf-8") as guide:
@@ -694,14 +738,19 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
                     "để dùng đúng mốc của đoạn nhạc đã cắt.\n"
                 )
         if state.get("template_kind") == "capcut_ai":
-            write_ai_handoff(asset_dir / AI_HANDOFF_NAME, timeline, blueprint)
+            handoff = write_ai_handoff(asset_dir / AI_HANDOFF_NAME, timeline, blueprint, choose_capcut_ai_media(state))
+            mode = "Image to video" if handoff.media_kind == "video" else "AI image"
+            models = " / ".join(handoff.suggested_models)
             guide = guide_path.read_text(encoding="utf-8")
             guide_path.write_text(
                 "# Gói soạn Mẫu AI CapCut\n\n"
-                f"Dùng `{AI_HANDOFF_NAME}` để xem ảnh mẫu, prompt và mốc biến hình. "
-                "Hai cảnh Before và After dùng chung một ảnh thay thế trong thiết kế mẫu. "
-                "Ảnh After trong gói là bản minh họa. Liên kết slot ảnh với tác vụ AI cần được "
-                "thiết lập trong luồng tác giả CapCut.\n\n" + guide,
+                f"- Chế độ: **{mode}** · 9:16. Model gợi ý: **{models}** nếu có trên tài khoản.\n"
+                f"- After: khung {handoff.after_start_frame}–{handoff.after_end_frame} "
+                f"(mốc cuối không tính), kéo dài {handoff.after_duration:.2f} giây.\n"
+                f"- Dùng `{AI_HANDOFF_NAME}` để lấy prompt và đường dẫn ảnh tham chiếu. "
+                "Nếu tạo video, chọn thời lượng đủ cho cảnh After, cắt đúng mốc và giữ nhạc của draft.\n"
+                "- Cảnh After hiện là minh họa. Trong luồng tác giả có hỗ trợ, liên kết một slot ảnh "
+                "với đầu vào AI rồi thử ảnh thứ hai. Chỉ đạt khi CapCut tự tạo lại After từ ảnh mới.\n\n" + guide,
                 encoding="utf-8",
             )
     except Exception as exc:

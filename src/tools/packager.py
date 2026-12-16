@@ -22,6 +22,7 @@ from src.tools.run_checkpoint import DeliveryRecord, read_delivery, save_deliver
 from src.tools.fcpxml import FCPXML_NAME
 from src.tools.capcut_ai import AI_HANDOFF_NAME
 from src.tools.lyrics import LYRICS_NAME
+from src.tools.timeline import LYRIC_BACKGROUND_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,12 @@ def _summary(state: AgentState, slot_count: int) -> str:
             lines.extend(("", "Hashtag gợi ý", " ".join(blueprint.seo_hashtags)))
         lines.append(f"Archetype · {blueprint.archetype}")
 
-    details = ["1 ảnh đầu vào · 2 cảnh" if native_ai else f"{slot_count} {'slot' if slot_count == 1 else 'slots'}"]
+    media_label = f"{slot_count} {'slot' if slot_count == 1 else 'slots'}"
+    if native_ai:
+        media_label = "1 ảnh đầu vào · 2 cảnh"
+    elif state.get("lyric_background_source"):
+        media_label = "1 video nền thay được · lời tách lớp"
+    details = [media_label]
     if slots := state.get("slots"):
         details.append(f"{slots[-1].end_time - slots[0].start_time:.3f} s")
     if (bpm := state.get("bpm")) is not None:
@@ -335,6 +341,8 @@ def packager_delivery_node(state: AgentState) -> DeliveryUpdate:
         root_files.append(asset_dir / AI_HANDOFF_NAME)
     if state.get("lyric_cues"):
         root_files.append(asset_dir / LYRICS_NAME)
+    if state.get("lyric_background_source"):
+        root_files.append(asset_dir / LYRIC_BACKGROUND_NAME)
     files = [path.resolve(strict=True) for path in root_files]
     if any(path.parent != asset_dir or not path.is_file() for path in files):
         raise ValueError("Every packaged file must be a file in the asset directory.")
@@ -391,7 +399,7 @@ def resume_delivery(state: AgentState, record: DeliveryRecord) -> DeliveryUpdate
             _remove_local_file(upload_path)
         files = [asset_dir / name for name in (
             "audio.mp3", "audio.wav", "preview_video.mp4", "timeline_guide.md", "timeline.json", FCPXML_NAME,
-            AI_HANDOFF_NAME, LYRICS_NAME,
+            AI_HANDOFF_NAME, LYRICS_NAME, LYRIC_BACKGROUND_NAME,
         )]
         files.extend(path for path in asset_dir.glob("*_slot.png") if re.fullmatch(r"\d+_slot\.png", path.name))
         files.extend(path for path in (asset_dir / "clean_bg").glob("*_slot.jpg")

@@ -156,17 +156,20 @@ class BeatAnalysisUpdate(TypedDict):
     beat_drop_timestamps: list[float]
     main_drop_timestamp: float | None
     strong_beat_timestamps: list[float]
+    beat_grid_timestamps: NotRequired[list[float]]
     cut_timestamps: list[float]
     slots: list[BeatSlot]
 
 
 CopyArchetype = Literal["upbeat", "chill", "slow"]
+CapCutAIMedia = Literal["image", "video"]
 
 
 class DirectorUpdate(TypedDict):
     blueprint: TemplateBlueprint
     copy_archetype: NotRequired[CopyArchetype]
     directed_effects: NotRequired[bool]
+    capcut_ai_media: NotRequired[CapCutAIMedia]
 
 
 class AssetBuildUpdate(TypedDict):
@@ -202,9 +205,13 @@ class LyricCue(BaseModel):
 
 class AgentState(TypedDict):
     template_kind: NotRequired[Literal["standard", "capcut_ai"]]
+    capcut_ai_media: NotRequired[CapCutAIMedia]
     review_image_count: NotRequired[bool]
+    review_music: NotRequired[bool]
+    approved_music: NotRequired[bool]
     approved_image_count: NotRequired[Annotated[int, Field(strict=True, ge=2)]]
     lyric_cues: NotRequired[list[LyricCue]]
+    lyric_background_source: NotRequired[Path]
     auto_lyrics: NotRequired[bool]
     lyric_song: NotRequired[str]
     custom_url: NotRequired[str]
@@ -225,6 +232,7 @@ class AgentState(TypedDict):
     beat_drop_timestamps: NotRequired[list[float]]
     main_drop_timestamp: NotRequired[float | None]
     strong_beat_timestamps: NotRequired[list[float]]
+    beat_grid_timestamps: NotRequired[list[float]]
     cut_timestamps: NotRequired[list[float]]
     slots: NotRequired[list[BeatSlot]]
     blueprint: NotRequired[TemplateBlueprint]

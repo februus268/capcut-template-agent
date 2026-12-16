@@ -15,6 +15,7 @@ from src.schemas.state import (
     WinningTemplateExample,
 )
 from src.skills import load_skill
+from src.tools.capcut_ai import choose_capcut_ai_media
 from src.tools.capcut_learner import load_benchmark_library
 from src.tools.edit_effects import MOTIONS, TRANSITIONS
 from src.tools.llm import StructuredOutputError, invoke_structured, run_9router_request
@@ -63,16 +64,14 @@ Write the tip as a short practical Vietnamese CapCut editing instruction.
   available. Prefix each with # and use only letters, digits, or underscores,
   at most 32 characters including #. Avoid claiming a tag is currently ranked.
 - capcut_transition: Select one exact code from edit_controls.transitions or auto.
-  This is the transition into the current scene. Use hard_cut for the opening.
-  Use mostly clean cuts. Use zoom_match or pull_match between related compositions.
-  Use push_up for vertical action, directional whips for directional action,
-  and roll_reveal at a transformation or a strong beat. Use dissolve or
-  dip_to_black in quiet sections. Reserve white flash for a major accent.
+  This is the transition into the current scene. Use hard_cut for the opening
+  and use clean cuts between accents. Follow the effect direction skill. Match
+  directional moves to the subject, reserve pronounced transitions for accented
+  cuts, and avoid repeating a transition on consecutive cuts.
 - capcut_effect: Select one exact code from edit_controls.motions or auto.
-  For portrait or lyric edits, use still holds, drift, lift or pull_back.
-  For energetic edits, use beat_pump, punch_in, tilt_pulse or snap_pan on accents.
-  Keep the first and last slides readable. Use two or three compatible effects
-  across the entire edit and give each one a reason to appear.
+  Keep the first and last slides readable. Choose a recurring hold motion and a
+  contrasting beat accent. On a longer sequence, add a different motion for a
+  change in subject, framing, or musical phrase. Use auto for an unclear cut.
 - visual_prompt: Follow the analog photography skill for candid source shots.
   Follow the archetype's creative direction for transformed or motion shots.
   Reserve lower-center overlay space where text is required and use a
@@ -233,6 +232,14 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
     theme = state.get("theme", "").strip()
     if not theme:
         raise ValueError("Director requires a non-empty theme.")
+    if state.get("lyric_background_source"):
+        return {"directed_effects": True, "blueprint": TemplateBlueprint(
+            theme=theme, archetype="lyric_vibe",
+            capcut_ai_effect_tip="Thay clip ở lớp Video nền. Giữ lớp Nhạc, Lời bài hát và lớp mở sáng riêng.",
+            scenes=[SceneBlueprint(slot_index=1, description="Một cảnh nền xuyên suốt đoạn lời bài hát",
+                                   visual_prompt="Continuous source footage provided by the creator", text_hook_vi="",
+                                   capcut_transition="dip_to_black", capcut_effect="none")],
+        )}
     slots = state.get("slots")
     if not slots:
         raise ValueError("Director requires beat slots from the beat analyzer.")
@@ -245,6 +252,7 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
     bpm = state.get("bpm")
     trend_context = state.get("trend_context", "")
     native_ai = state.get("template_kind") == "capcut_ai"
+    ai_media = choose_capcut_ai_media(state) if native_ai else None
     has_timed_lyrics = bool(state.get("lyric_cues"))
     custom_idea = state.get("custom_idea", "").strip()
     mood = custom_idea or f"{theme} {visual_style} {track.title if track else ''}"
@@ -278,8 +286,10 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
         SYSTEM_PROMPT,
         load_skill("analog_film_photography.md"),
         load_skill("retention_copywriting.md"),
+        load_skill("effect_direction.md"),
     ))
     if native_ai:
+        brief_data["capcut_ai_media"] = ai_media
         system_prompt += (
             "\nAuthor a one-photo CapCut AI transformation handoff. The two scenes share "
             "one replaceable portrait. Scene 1 is the sample input. Scene 2 shows the same person "
@@ -287,6 +297,12 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
             "of replaceable inputs differs from the number of timeline scenes. Describe an original "
             "costume and look that could work with any person's replacement photo."
         )
+        if ai_media == "video":
+            system_prompt += (
+                "\nThe CapCut authoring mode is Image to video. In the After scene description, "
+                "give one concise, physically coherent subject or camera action that can be "
+                "performed in the allocated shot. The visual prompt should describe the transformed frame."
+            )
     else:
         system_prompt += (
             "\nFor this standard template, keep the CapCut tip compatible with the free editor. "
@@ -310,4 +326,9 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
             "scenes": [scene.model_copy(update={"text_hook_vi": ""}) for scene in blueprint.scenes],
         })
     logger.info("Validated %d scenes for %s", len(blueprint.scenes), blueprint.archetype)
-    return {"blueprint": blueprint.with_archetype_pacing(), "copy_archetype": copy_archetype, "directed_effects": True}
+    update: DirectorUpdate = {
+        "blueprint": blueprint.with_archetype_pacing(), "copy_archetype": copy_archetype, "directed_effects": True,
+    }
+    if ai_media is not None:
+        update["capcut_ai_media"] = ai_media
+    return update

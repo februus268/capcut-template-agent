@@ -1,20 +1,34 @@
 """The 30 fps edit plan shared by the renderer, guide, and bundle."""
 
+import re
+from bisect import bisect_right
 from math import ceil
 from typing import Literal, cast
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.schemas.state import MOTION_ARCHETYPES, AgentState, BeatSlot, SeoHashtag, SeoTitle, TemplateBlueprint
 from src.tools.beat_analyzer import RAPID_SLOT_SECONDS
-from src.tools.edit_effects import FLASH_SECONDS, MOTIONS, TRANSITIONS, Motion, Transition
+from src.tools.edit_effects import (
+    ACCENT_MOTIONS, ACCENT_TRANSITIONS, BEAT_ACCENT_FRAMES, FLASH_SECONDS,
+    LIGHT_TRANSITIONS, MOTIONS, QUICK_MOTIONS, TRANSITIONS,
+    Edit, Motion, Pose, Transition, beat_accent_pose, motion_pose, normalized_style, theme_edits,
+)
 from src.tools.lyrics import LyricFrameCue, align_lyrics, clean_lyric_text
 
 FPS = 30
+LYRIC_BACKGROUND_NAME = "lyric_background.mp4"
 TRANSITION_FRAMES: dict[Transition, int] = {
     "hard_cut": 0, "dissolve": 6, "flash": ceil(FLASH_SECONDS * FPS),
     "dip_to_black": 5, "whip_left": 5, "whip_right": 5, "zoom_match": 5,
     "pull_match": 6, "roll_reveal": 6, "push_up": 5,
+    "soft_zoom_blend": 8, "sweep_down": 6, "diagonal_left": 6, "diagonal_right": 6,
+    "spin_out": 6, "amber_wash": 5,
+    "slide_left": 7, "slide_right": 7, "drop_away": 7, "lift_away": 7,
+    "sweep_northwest": 6, "sweep_northeast": 6, "sweep_southwest": 6, "sweep_southeast": 6,
+    "roll_left": 7, "roll_right": 7, "zoom_through": 5, "recede": 8,
+    "gentle_fade": 10, "dip_to_navy": 8, "dip_to_rose": 9,
+    "cream_wash": 6, "cool_wash": 6, "spring_exit": 8,
 }
 
 
@@ -29,6 +43,7 @@ class TimelineSlot(BaseModel):
     motion: Motion
     accent: Literal["none", "strong_beat", "energy_rise", "main_drop"]
     text_hook_vi: str
+    beat_motion_frames: list[int] = Field(default_factory=list, description="Clip-relative beat accent frames")
 
 
 class Timeline(BaseModel):
@@ -39,6 +54,7 @@ class Timeline(BaseModel):
     source_start_seconds: float
     source_end_seconds: float
     audio: str
+    background_video: Literal["lyric_background.mp4"] | None = None
     audio_edge_fades: bool = False
     theme: str
     archetype: str
@@ -60,10 +76,18 @@ class Timeline(BaseModel):
     def clean_caption_tracks(cls, cues: list[LyricFrameCue]) -> list[LyricFrameCue]:
         return [cue.model_copy(update={"text": text}) for cue in cues if (text := clean_lyric_text(cue.text))]
 
+    @model_validator(mode="after")
+    def validate_lyric_video(self) -> "Timeline":
+        if self.background_video and (len(self.slots) != 1 or not self.lyrics or self.archetype != "lyric_vibe"
+                                      or self.template_kind != "standard"):
+            raise ValueError("A lyric video requires one standard clip and timed lyrics.")
+        return self
+
 
 def _directed_edit(
     transition_code: str, motion_code: str, *, index: int, energetic: bool,
     post_drop: bool, accent: str, previous: Transition, flash_ready: bool, reveal: bool,
+    theme_default: Edit | None,
 ) -> tuple[Transition, Motion]:
     transition_code = transition_code.strip().casefold()
     motion_code = motion_code.strip().casefold()
@@ -73,7 +97,8 @@ def _directed_edit(
         if accent == "strong_beat":
             accents: tuple[tuple[Transition, Motion], ...] = (
                 ("hard_cut", "beat_pump"), ("push_up", "snap_pan"), ("whip_left", "punch_in"),
-                ("hard_cut", "none"), ("whip_right", "tilt_pulse"),
+                ("hard_cut", "none"), ("whip_right", "tilt_pulse"), ("zoom_through", "step_zoom"),
+                ("sweep_southeast", "bass_bounce"), ("hard_cut", "kick_left"), ("roll_right", "shutter_jolt"),
             )
             transition, motion = accents[index % len(accents)]
         if accent == "main_drop":
@@ -81,26 +106,72 @@ def _directed_edit(
         elif accent == "energy_rise":
             transition, motion = "roll_reveal", "snap_pan"
     else:
-        holds: tuple[Motion, ...] = ("none", "lift", "drift_right", "pull_back", "drift_left")
-        motion = holds[index % len(holds)]
-        transition = "dissolve" if index % 4 == 1 else "pull_match" if index % 4 == 3 else "hard_cut"
+        holds: tuple[Edit, ...] = (
+            ("hard_cut", "none"), ("dissolve", "lift"), ("hard_cut", "drift_right"), ("pull_match", "pull_back"),
+            ("hard_cut", "drift_left"), ("gentle_fade", "portrait_float"), ("slide_right", "detail_scan_left"),
+            ("hard_cut", "handheld_sway"), ("recede", "micro_pull"),
+        )
+        transition, motion = holds[index % len(holds)]
         if post_drop and accent in {"main_drop", "energy_rise"}:
             transition = "dip_to_black"
     if reveal and accent != "main_drop":
         transition, motion = "roll_reveal", "punch_in"
+    elif theme_default is not None:
+        transition, motion = theme_default
     if transition_code in TRANSITIONS:
         transition = cast(Transition, transition_code)
     if motion_code in MOTIONS:
         motion = cast(Motion, motion_code)
-    if transition == "flash" and (not energetic or not flash_ready or accent not in {"main_drop", "energy_rise"}):
+    if transition in LIGHT_TRANSITIONS and (
+        not flash_ready or accent not in {"main_drop", "energy_rise"} or (transition == "flash" and not energetic)
+    ):
         transition = "hard_cut"
-    if transition in {"roll_reveal", "push_up"} and (not energetic or (accent == "none" and not reveal)):
+    if transition in ACCENT_TRANSITIONS and (
+        not energetic or (accent == "none" and not reveal)
+    ):
         transition = "hard_cut"
-    if motion == "snap_pan" and (not energetic or (accent == "none" and not reveal)):
+    if motion in ACCENT_MOTIONS and (not energetic or (accent == "none" and not reveal)):
         motion = "none"
     if transition == previous:
         transition = "hard_cut"
     return transition, motion
+
+
+def slot_pose(slot: TimelineSlot, frame: int, fps: int) -> Pose:
+    base = motion_pose(slot.motion, frame / fps, (slot.end_frame - slot.start_frame) / fps)
+    hit = bisect_right(slot.beat_motion_frames, frame) - 1
+    if hit < 0 or (elapsed := frame - slot.beat_motion_frames[hit]) >= BEAT_ACCENT_FRAMES:
+        return base
+    pulse = beat_accent_pose(slot.index + hit, elapsed)
+    return Pose(scale=base.scale * pulse.scale, x=base.x + pulse.x, y=base.y + pulse.y,
+                angle=base.angle + pulse.angle, opacity=base.opacity)
+
+
+def slot_motion_keyframes(slot: TimelineSlot, fps: int) -> list[tuple[int, Pose]]:
+    if slot.motion == "none" and not slot.beat_motion_frames:
+        return []
+    length = slot.end_frame - slot.start_frame
+    frames = {0, length // 4, length // 2, 3 * length // 4, length - 1}
+    if slot.motion in QUICK_MOTIONS:
+        frames.update(range(min(length, round(0.25 * fps) + 1)))
+    for hit in slot.beat_motion_frames:
+        frames.update(range(max(0, hit - 1), min(length, hit + BEAT_ACCENT_FRAMES + 1)))
+    return [(frame, slot_pose(slot, frame, fps)) for frame in sorted(frames)]
+
+
+def _remix_beats(state: AgentState, blueprint: TemplateBlueprint, origin: float) -> list[int]:
+    if (state.get("template_kind") == "capcut_ai" or not state.get("directed_effects")
+            or (state.get("bpm") or 0) < 125):
+        return []
+    track = state.get("trend_track")
+    cues = normalized_style(" ".join((blueprint.theme, state.get("custom_idea", ""), track.title if track else "")))
+    if state.get("copy_archetype") != "upbeat" and not re.search(
+        r"\b(?:remix|dance|vu dao|dieu nhay|speed up|edm|giat giat)\b", cues,
+    ):
+        return []
+    beats = [*state.get("beat_grid_timestamps", []), *state.get("strong_beat_timestamps", []),
+             *state.get("beat_drop_timestamps", [])]
+    return sorted({round((point - origin) * FPS) for point in beats})
 
 
 def build_timeline(
@@ -114,8 +185,13 @@ def build_timeline(
     main_drop = state.get("main_drop_timestamp")
     main_drop_frame = round((main_drop - origin) * FPS) if main_drop is not None else None
     directed = state.get("directed_effects", False)
-    energetic = (blueprint.archetype in MOTION_ARCHETYPES or blueprint.archetype == "pure_beat_sync"
+    lyric_video = bool(state.get("lyric_background_source"))
+    remix_beats = [] if lyric_video else _remix_beats(state, blueprint, origin)
+    energetic = (bool(remix_beats) or blueprint.archetype in MOTION_ARCHETYPES or blueprint.archetype == "pure_beat_sync"
                  or (blueprint.archetype == "hook_only" and state.get("copy_archetype") == "upbeat"))
+    track = state.get("trend_track")
+    palette = theme_edits(state.get("custom_idea", ""), blueprint.theme, track.title if track else "") if directed else None
+    last_pulse = -FPS
     last_flash = -FPS
     rapid_index = 0
     edit_slots: list[TimelineSlot] = []
@@ -134,13 +210,21 @@ def build_timeline(
             if i == 1 and state.get("template_kind") == "capcut_ai":
                 transition, motion = "roll_reveal", "punch_in"
             elif 0 < i < len(slots) - 1:
+                post_drop = main_drop_frame is not None and start >= main_drop_frame
+                theme_default = None
+                if palette:
+                    holds, accents = palette
+                    accent_edits = energetic and accent != "none" and (post_drop or main_drop_frame is None)
+                    edits = accents if accent_edits else holds
+                    theme_default = edits[(i - 1) % len(edits)]
                 transition, motion = _directed_edit(
                     scene.capcut_transition, scene.capcut_effect, index=i, energetic=energetic,
-                    post_drop=main_drop_frame is not None and start >= main_drop_frame, accent=accent,
+                    post_drop=post_drop, accent=accent,
                     previous=edit_slots[-1].transition, flash_ready=start - last_flash >= FPS,
                     reveal=blueprint.archetype == "ai_transformation" and i % 2 == 1,
+                    theme_default=theme_default,
                 )
-            if transition == "flash":
+            if transition in LIGHT_TRANSITIONS:
                 last_flash = start
         elif i and any(word in scene.capcut_transition.casefold() for word in ("dissolve", "crossfade")):
             transition = "dissolve"
@@ -163,21 +247,32 @@ def build_timeline(
             if accent in {"main_drop", "energy_rise"} or alternate_flash:
                 transition = "flash"
         frames = TRANSITION_FRAMES[transition]
-        if directed:
+        if lyric_video:
+            transition, motion, frames = "dip_to_black", "none", round(0.85 * FPS)
+        elif directed:
             frames = min(frames, (end - start) // 2)
         elif transition == "dissolve":
             frames = 5
         elif transition == "flash" and motion != "beat_pump":
             frames = 2
         stem = f"{slot.index:0{digits}d}_slot"
+        beat_motion_frames: list[int] = []
+        earliest = max(start + round(0.4 * FPS), round(1.8 * FPS))
+        latest = min(end - BEAT_ACCENT_FRAMES - 1, boundaries[-1] - round(0.7 * FPS))
+        for hit in remix_beats[bisect_right(remix_beats, earliest - 1):bisect_right(remix_beats, latest)]:
+            if hit - last_pulse >= FPS:
+                beat_motion_frames.append(hit - start)
+                last_pulse = hit
         edit_slots.append(TimelineSlot(
             index=slot.index, image=f"{stem}.png", clean_background=f"clean_bg/{stem}.jpg",
             start_frame=start, end_frame=end, transition=transition,
             transition_frames=min(frames, end - start), motion=motion, accent=accent,
             text_hook_vi=scene.text_hook_vi,
+            beat_motion_frames=beat_motion_frames,
         ))
     return Timeline(
         source_start_seconds=origin, source_end_seconds=slots[-1].end_time, audio=audio,
+        background_video=LYRIC_BACKGROUND_NAME if lyric_video else None,
         audio_edge_fades=audio == "audio.wav",
         theme=blueprint.theme, archetype=blueprint.archetype,
         template_kind=state.get("template_kind", "standard"),

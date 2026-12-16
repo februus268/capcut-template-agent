@@ -20,11 +20,11 @@ from filelock import FileLock
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from src.schemas.state import MOTION_ARCHETYPES, TemplateArchetype
-from src.tools.capcut_ai import AI_HANDOFF_NAME
-from src.tools.edit_effects import QUICK_MOTIONS, motion_pose, transition_pose
+from src.tools.capcut_ai import AI_HANDOFF_NAME, CapCutAIHandoff
+from src.tools.edit_effects import TRANSITION_FILLS, Pose, Transition, transition_pose
 from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, LYRIC_FONT, lyric_entry_frames, lyric_layout
 from src.tools.run_checkpoint import atomic_text
-from src.tools.timeline import Timeline
+from src.tools.timeline import Timeline, slot_motion_keyframes
 
 logger = logging.getLogger(__name__)
 HOOK_FONT = Path(__file__).resolve().parents[2] / "assets" / "fonts" / "Quicksand-Bold.ttf"
@@ -133,6 +133,8 @@ def export_draft(
     images: dict[int, Path] | None = None,
     *,
     bundle_hash: str | None = None,
+    ai_handoff: CapCutAIHandoff | None = None,
+    background_video: Path | None = None,
 ) -> Path:
     try:
         import pycapcut as cc
@@ -141,6 +143,8 @@ def export_draft(
 
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         raise ValueError("Invalid CapCut draft name.")
+    if bool(timeline.background_video) != bool(background_video):
+        raise ValueError("The draft requires the video background named in its timeline.")
     if not timeline.slots or any(
         slot.index != i or slot.start_frame != previous or slot.end_frame <= slot.start_frame
         for i, (slot, previous) in enumerate(
@@ -157,6 +161,19 @@ def export_draft(
     def micros(frame: int) -> int:
         return round(frame * 1_000_000 / timeline.fps)
 
+    def add_pose_keyframes(segment: cc.VideoSegment, frames: list[tuple[int, Pose]]) -> None:
+        for field, property_, neutral in (
+            ("scale", cc.KeyframeProperty.uniform_scale, 1.0),
+            ("x", cc.KeyframeProperty.position_x, 0.0),
+            ("y", cc.KeyframeProperty.position_y, 0.0),
+            ("angle", cc.KeyframeProperty.rotation, 0.0),
+            ("opacity", cc.KeyframeProperty.alpha, 1.0),
+        ):
+            values = [(offset, getattr(pose, field)) for offset, pose in frames]
+            if any(value != neutral for _, value in values):
+                for offset, value in values:
+                    segment.add_keyframe(property_, offset, value)
+
     with TemporaryDirectory(dir=root, prefix=".draft-") as temp:
         stage = Path(temp) / name
         project = cc.DraftFolder(temp).create_draft(name, timeline.width, timeline.height, timeline.fps)
@@ -169,7 +186,8 @@ def export_draft(
         audio_material = cc.AudioMaterial(str(music))
         duration = micros(timeline.slots[-1].end_frame)
         audio_duration = min(duration, audio_material.duration)
-        project.add_track(cc.TrackType.video, "Ảnh và clip")
+        visual_track = "Video nền" if background_video else "Ảnh và clip"
+        project.add_track(cc.TrackType.video, visual_track)
         project.add_track(cc.TrackType.audio, "Nhạc")
         project.add_segment(cc.AudioSegment(audio_material, cc.Timerange(0, audio_duration)), "Nhạc")
         if any(slot.text_hook_vi.strip() for slot in timeline.slots):
@@ -182,11 +200,10 @@ def export_draft(
         has_transitions = any(slot.transition != "hard_cut" for slot in timeline.slots)
         if has_transitions:
             project.add_track(cc.TrackType.video, "Hiệu ứng chuyển cảnh", relative_index=1)
-        fills = {}
-        for transition, filename, color in (("flash", "white-flash.png", "white"),
-                                            ("dip_to_black", "black-dip.png", "black")):
+        fills: dict[Transition, cc.VideoMaterial] = {}
+        for transition, color in TRANSITION_FILLS.items():
             if any(slot.transition == transition for slot in timeline.slots):
-                fill_path = media / filename
+                fill_path = media / f"{transition}.png"
                 with Image.new("RGB", (timeline.width, timeline.height), color) as fill:
                     fill.save(fill_path)
                 fills[transition] = cc.VideoMaterial(str(fill_path))
@@ -206,7 +223,12 @@ def export_draft(
                     )
                     placeholder.save(photo, quality=90)
 
-            material = cc.VideoMaterial(str(photo), material_name=f"Slot {slot.index:02d}")
+            if background_video is not None:
+                clip_path = media / background_video.name
+                shutil.copyfile(background_video, clip_path)
+                material = cc.VideoMaterial(str(clip_path), material_name="Video nền · thay clip")
+            else:
+                material = cc.VideoMaterial(str(photo), material_name=f"Slot {slot.index:02d}")
             if slot.index == 1:
                 with Image.open(photo) as cover:
                     cover.thumbnail((270, 480))
@@ -215,23 +237,11 @@ def export_draft(
             length = micros(slot.end_frame) - start
             timing = cc.Timerange(start, length)
             segment = cc.VideoSegment(material, timing)
-            if slot.motion != "none":
-                # CapCut interpolates linearly between samples of the preview's motion curve.
-                points = {0, length - 1}
-                if slot.motion in QUICK_MOTIONS:
-                    points.update(offset for offset in (33_333, 66_667, 100_000, 150_000, 250_000) if offset < length)
-                else:
-                    points.update(length * step // 4 for step in (1, 2, 3))
-                for offset in sorted(points):
-                    pose = motion_pose(slot.motion, offset / 1_000_000, length / 1_000_000)
-                    segment.add_keyframe(cc.KeyframeProperty.uniform_scale, offset, pose.scale)
-                    if slot.motion in {"drift_left", "drift_right", "snap_pan"}:
-                        segment.add_keyframe(cc.KeyframeProperty.position_x, offset, pose.x)
-                    if slot.motion == "lift":
-                        segment.add_keyframe(cc.KeyframeProperty.position_y, offset, pose.y)
-                    if slot.motion == "tilt_pulse":
-                        segment.add_keyframe(cc.KeyframeProperty.rotation, offset, pose.angle)
-            project.add_segment(segment, "Ảnh và clip")
+            # CapCut interpolates between samples of the shared motion curve.
+            poses = [(micros(slot.start_frame + frame) - start, pose)
+                     for frame, pose in slot_motion_keyframes(slot, timeline.fps)]
+            add_pose_keyframes(segment, poses)
+            project.add_segment(segment, visual_track)
             if slot.text_hook_vi.strip():
                 hook = slot.text_hook_vi.strip()
                 if hook_style in MOTION_ARCHETYPES:
@@ -256,18 +266,10 @@ def export_draft(
                 overlay_length = micros(slot.start_frame + slot.transition_frames) - start
                 overlay = cc.VideoSegment(overlay_source, cc.Timerange(start, overlay_length))
                 if timeline.directed_effects:
-                    for frame in range(slot.transition_frames):
-                        offset = micros(slot.start_frame + frame) - start
-                        pose = transition_pose(slot.transition, frame, slot.transition_frames)
-                        overlay.add_keyframe(cc.KeyframeProperty.alpha, offset, pose.opacity)
-                        if slot.transition != "dissolve" and slot.transition not in fills:
-                            overlay.add_keyframe(cc.KeyframeProperty.uniform_scale, offset, pose.scale)
-                        if slot.transition in {"whip_left", "whip_right"}:
-                            overlay.add_keyframe(cc.KeyframeProperty.position_x, offset, pose.x)
-                        if slot.transition == "push_up":
-                            overlay.add_keyframe(cc.KeyframeProperty.position_y, offset, pose.y)
-                        if slot.transition == "roll_reveal":
-                            overlay.add_keyframe(cc.KeyframeProperty.rotation, offset, pose.angle)
+                    frames = [(micros(slot.start_frame + frame) - start,
+                               transition_pose(slot.transition, frame, slot.transition_frames))
+                              for frame in range(slot.transition_frames)]
+                    add_pose_keyframes(overlay, frames)
                 else:
                     opacity = 0.88 if slot.transition == "flash" else 0.83
                     overlay.add_keyframe(cc.KeyframeProperty.alpha, 0, opacity)
@@ -342,14 +344,21 @@ def export_draft(
         metadata_file = stage / "draft_meta_info.json"
         metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
         now = time_ns() // 1000
-        display_name = (" ".join(timeline.theme.split())[:72] or name) if bundle_hash else name
-        if bundle_hash and timeline.template_kind == "standard":
-            display_name = f"{display_name} (Free)"
+        fallback_name = name.removesuffix("-Free") if name.startswith("CapCut-") else name
+        display_name = (" ".join(timeline.theme.split())[:72] or fallback_name) if bundle_hash else fallback_name
         metadata.update(draft_id=str(uuid4()).upper(), draft_name=display_name, draft_fold_path=target.as_posix(),
                         draft_root_path=root.as_posix(), draft_cover=(target / "draft_cover.jpg").as_posix(),
                         tm_draft_create=now, tm_draft_modified=now, tm_duration=duration)
         metadata_file.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
         (stage / "timeline.json").write_text(timeline.model_dump_json(indent=2), encoding="utf-8")
+        if ai_handoff is not None and images is not None:
+            before, after = timeline.slots
+            draft_handoff = ai_handoff.model_copy(update={
+                "sample_photo": f"media/slot-{before.index:02d}{images[before.index].suffix.lower()}",
+                "demo_after_image": f"media/slot-{after.index:02d}{images[after.index].suffix.lower()}",
+                "audio": f"media/{music.name}",
+            })
+            (stage / AI_HANDOFF_NAME).write_text(draft_handoff.model_dump_json(indent=2) + "\n", encoding="utf-8")
         if bundle_hash:
             (stage / "bundle.sha256").write_text(bundle_hash + "\n", encoding="ascii")
         stage.rename(target)
@@ -383,7 +392,7 @@ def _draft_name(key: str, timeline: Timeline) -> str:
 
 
 def draft_from_bundle(bundle: Path, root: Path, *, bundle_hash: str | None = None) -> Path:
-    """Read only the clean scene images and unflattened edit plan from a ZIP."""
+    """Read the clean images, AI authoring handoff and edit plan from a ZIP."""
     with ZipFile(bundle) as archive, TemporaryDirectory() as temp:
         folder = Path(temp)
         timeline = _bundle_timeline(archive)
@@ -400,9 +409,19 @@ def draft_from_bundle(bundle: Path, root: Path, *, bundle_hash: str | None = Non
             with _bundle_entry(archive, slot.clean_background, 16 * MIB) as zipped, destination.open("wb") as image:
                 shutil.copyfileobj(zipped, image)
             images[slot.index] = destination
+        background_video = None
+        if timeline.background_video:
+            background_video = folder / timeline.background_video
+            with _bundle_entry(archive, timeline.background_video, 32 * MIB) as zipped, background_video.open("wb") as video:
+                shutil.copyfileobj(zipped, video)
         stem = re.sub(r"[^A-Za-z0-9_-]", "-", bundle.stem)
         name = _draft_name(bundle_hash[:16] if bundle_hash else stem, timeline)
-        return export_draft(timeline, root, name, audio, images, bundle_hash=bundle_hash)
+        ai_handoff = None
+        if timeline.template_kind == "capcut_ai" and len(timeline.slots) == 2 and AI_HANDOFF_NAME in archive.namelist():
+            with _bundle_entry(archive, AI_HANDOFF_NAME, MIB) as specification:
+                ai_handoff = CapCutAIHandoff.model_validate_json(specification.read())
+        return export_draft(timeline, root, name, audio, images, bundle_hash=bundle_hash, ai_handoff=ai_handoff,
+                            background_video=background_video)
 
 
 def default_draft_root() -> Path:

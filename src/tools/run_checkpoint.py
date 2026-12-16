@@ -54,6 +54,14 @@ def save_render_checkpoint(state: AgentState, default_output: Path) -> AgentStat
     update: AgentState = {
         "audio_path": audio_snapshot, "run_dir": directory, "asset_dir": asset_dir, "output_dir": output,
     }
+    if source := state.get("lyric_background_source"):
+        snapshot = directory / f"lyric-source{source.suffix.lower()}"
+        if source.resolve() != snapshot:
+            with TemporaryDirectory(dir=directory, prefix=".video-source-") as temp:
+                staged_video = Path(temp) / snapshot.name
+                copyfile(source, staged_video)
+                staged_video.replace(snapshot)
+        update["lyric_background_source"] = snapshot
     value = {**state, **update}
     try:
         atomic_text(path, STATE.dump_json(value, indent=2).decode("utf-8"))
@@ -68,11 +76,14 @@ def load_render_checkpoint(directory: Path) -> AgentState:
     state = STATE.validate_json((directory / "state.json").read_bytes())
     output = directory.parent.parent
     asset_dir = state.get("asset_dir")
+    video_source = state.get("lyric_background_source")
     if (
         directory.parent.name != ".runs"
         or state.get("run_dir") != directory
         or Path(state.get("output_dir", "")) != output
         or Path(state.get("audio_path", "")) != directory / "source.mp3"
+        or (video_source is not None and (video_source.parent != directory or
+                                        video_source.name not in {"lyric-source.mp4", "lyric-source.mov"}))
         or asset_dir is None or asset_dir.parent != output or asset_dir.resolve() != asset_dir
         or not re.fullmatch(r"capcut_[a-z0-9_]{8}", asset_dir.name)
     ):

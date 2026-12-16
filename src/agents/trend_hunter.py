@@ -613,11 +613,15 @@ def trend_hunter_node(state: AgentState) -> TrendHunterUpdate:
         trend = _find_trend(ffmpeg, state.get("forced_archetype", "").strip(),
                             song_name=state.get("lyric_song", "").strip(), require_lyrics=require_lyrics)
 
-    signals = _trend_signals(trend.url, trend.track, trend.info)
-    signals["discovery_source"] = trend.source
-    if trend.topic:
-        signals["trend_query"] = trend.topic
-    brief = _create_brief(trend.track, signals, custom_idea)
+    if state.get("lyric_background_source"):
+        brief = TrendCreative(theme=custom_idea[:160] or trend.track.title[:160], visual_style="Video nền giữ cảnh liên tục",
+                              trend_context="Mẫu lyric một clip với video nền do người dùng cung cấp.")
+    else:
+        signals = _trend_signals(trend.url, trend.track, trend.info)
+        signals["discovery_source"] = trend.source
+        if trend.topic:
+            signals["trend_query"] = trend.topic
+        brief = _create_brief(trend.track, signals, custom_idea)
     trend_context = brief.trend_context
     if custom_idea:
         trend_context += f"\n\nCreator's requested concept: {custom_idea}"

@@ -1,18 +1,19 @@
 """Render a vertical preview with the same slot boundaries as the timeline."""
 
 from bisect import bisect_right
+from contextlib import ExitStack
 from functools import lru_cache
 from math import ceil, cos, floor, inf, nextafter, radians, sin
 from pathlib import Path
 
 import numpy as np
-from moviepy import AudioFileClip, VideoClip
+from moviepy import AudioFileClip, VideoClip, VideoFileClip
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFilter
 
-from src.tools.edit_effects import Pose, motion_pose, transition_pose
+from src.tools.edit_effects import TRANSITION_FILLS, Pose, motion_pose, transition_pose
 from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, lyric_entry_frames, lyric_layout
-from src.tools.timeline import FLASH_SECONDS, Motion, Timeline
+from src.tools.timeline import FLASH_SECONDS, Motion, Timeline, slot_pose
 
 def _lyric_overlay(text: str, width: int, height: int) -> Image.Image:
     wrapped, font, _ = lyric_layout(text, width, height)
@@ -61,6 +62,7 @@ def render_preview(
     lyric_overlay = lru_cache(maxsize=16)(_lyric_overlay)
     duration = timeline.source_end_seconds - timeline.source_start_seconds
     video_duration = nextafter(timeline.slots[-1].end_frame / fps, inf)
+    background: VideoFileClip | None = None
 
     @lru_cache(maxsize=3)
     def load_image(index: int, clean: bool) -> Image.Image:
@@ -70,9 +72,10 @@ def render_preview(
 
     def zoom_frame(index: int, frame: int, *, clean: bool = False) -> Image.Image:
         slot = timeline.slots[index]
+        if background is not None:
+            return Image.fromarray(background.get_frame(frame / fps))
         image = load_image(index, clean)
-        return _move_image(image, motion_pose(slot.motion, (frame - slot.start_frame) / fps,
-                                             (slot.end_frame - slot.start_frame) / fps))
+        return _move_image(image, slot_pose(slot, frame - slot.start_frame, fps))
 
     def edit_frame(frame: int) -> NDArray[np.uint8]:
         index = bisect_right(starts, frame) - 1
@@ -81,9 +84,8 @@ def render_preview(
         with zoom_frame(index, frame) as current:
             if timeline.directed_effects and offset < slot.transition_frames:
                 pose = transition_pose(slot.transition, offset, slot.transition_frames)
-                if slot.transition in {"flash", "dip_to_black"}:
-                    tone = 255 if slot.transition == "flash" else 0
-                    with Image.new("RGB", current.size, (tone, tone, tone)) as fill:
+                if color := TRANSITION_FILLS.get(slot.transition):
+                    with Image.new("RGB", current.size, color) as fill:
                         with Image.blend(current, fill, pose.opacity) as mixed:
                             return np.array(mixed)
                 with load_image(index - 1, True).convert("RGBA") as previous:
@@ -130,7 +132,11 @@ def render_preview(
                 return np.array(picture)
         return pixels
 
-    with AudioFileClip(str(asset_dir / timeline.audio)) as audio, VideoClip(frame_at, duration=video_duration) as video:
+    with ExitStack() as resources:
+        if timeline.background_video:
+            background = resources.enter_context(VideoFileClip(str(asset_dir / timeline.background_video), audio=False))
+        audio = resources.enter_context(AudioFileClip(str(asset_dir / timeline.audio)))
+        video = resources.enter_context(VideoClip(frame_at, duration=video_duration))
         video.audio = audio.with_duration(min(duration, audio.duration))
         video.write_videofile(
             str(path), fps=fps, codec="libx264", audio_codec="aac",
