@@ -1,6 +1,6 @@
 # Februus — CapCut Template Multi-Agent Pipeline
 
-![Februus Creator Workspace — CapCut Template Multi-Agent Pipeline](docs/github/social-preview.png)
+![Illustrated Februus workspace in a macOS-style window with progress, storyboard, and a vertical preview](docs/github/social-preview.png)
 
 [![Stars](https://img.shields.io/github/stars/februus268/capcut-template-agent?style=flat-square&logo=github)](https://github.com/februus268/capcut-template-agent/stargazers)
 [![Forks](https://img.shields.io/github/forks/februus268/capcut-template-agent?style=flat-square&logo=github)](https://github.com/februus268/capcut-template-agent/forks)
@@ -14,14 +14,14 @@
 [![MoviePy](https://img.shields.io/badge/MoviePy-video%20rendering-783D93?style=flat-square)](https://github.com/Zulko/moviepy)
 [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-147EAA?style=flat-square&logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
 
-Februus turns a trending sound, a YouTube or TikTok link, or a local MP3 into an **editable CapCut draft**. Audition the track, approve the excerpt and photo count in Studio, then review the finished edit in CapCut.
+Start with a sound. Finish with an **editable CapCut draft**. Februus finds the cuts, builds the timeline, and packages the result. You choose the excerpt, set the photo count, and make the final call in CapCut.
 
 ## 🎬 Key features
 
-- **Find the cut.** Discover Vietnamese music from public trend signals, pick a continuous excerpt, and align cuts to beats and energy changes with Librosa.
-- **Plan before rendering.** LangGraph guides creative direction and review. The Critic reviews the blueprint before rendering.
-- **Keep the edit reusable.** A shared timeline drives the vertical preview, editable CapCut tracks, and Final Cut Pro export. The ZIP also includes Vietnamese title and hashtag suggestions.
-- **Resume a run.** Checkpoints preserve the approved music and completed work. A failed Telegram upload can be retried without rendering again.
+- **Find the cut.** Discover Vietnamese tracks from public trends or bring your own link or MP3. Audition a continuous excerpt with cuts lined up to the beat.
+- **Try three edits before the first render.** For multi-slot standard templates, Februus scores different treatments on the same cuts and renders the winner.
+- **Replace media in CapCut.** The draft keeps media, music, text, and transitions on editable tracks. Preview the whole edit or inspect individual scenes in Studio.
+- **Pick up where you left off.** Checkpoints save approved music, completed renders, and Telegram delivery receipts.
 
 ### Template modes
 
@@ -59,7 +59,7 @@ Copy [.env.example](.env.example) to `.env`, start 9router, and set its base URL
 python -X utf8 -m src.tools.studio_launcher
 ```
 
-Choose **Auto** or **Paste a link**, pick a template type, and add an idea if you have one. Review the excerpt before rendering. The workspace shows live progress, the storyboard, and a 9:16 preview with FCPXML and ZIP downloads. Select **EN** in the header for English or **VI** for Vietnamese.
+Choose **Auto** or **Paste a link**, then pick a template type. Approve the music and photo count before rendering. Follow the six-stage tracker, inspect the 9:16 preview, and download the FCPXML or ZIP. Switch between English and Vietnamese using **EN** or **VI**.
 
 ### Run from the command line
 
@@ -70,7 +70,7 @@ python main.py --audio input/sample.mp3 --theme "Saigon after dark"
 python main.py --daily
 ```
 
-Use `--archetype hook_only` to choose a style or `--learn` to refresh public CapCut benchmarks. Daily mode resumes incomplete work and skips the date after confirmed delivery. On Windows, use a shortcut in Shell Startup to run daily mode at sign-in.
+Use `--archetype hook_only` to choose a style or `--learn` to refresh public CapCut benchmarks. Daily mode resumes incomplete work and skips the date after confirmed delivery. [Windows launchers and startup](docs/04-operations/windows-launchers.md)
 
 ### Open a draft in CapCut Desktop
 
@@ -81,7 +81,7 @@ python -m pip install -r requirements-capcut.txt
 python main.py --import-capcut "C:\path\to\bundle.zip"
 ```
 
-You can also use **Import ZIP into CapCut** in Studio or [the Windows ZIP importer](Import-CapCut-ZIP.cmd). Close CapCut before importing, then find the draft under **Projects**. To open the draft automatically after Telegram delivery, run `python main.py --auto --open-capcut`.
+You can also use **Import ZIP into CapCut** in Studio or [the Windows ZIP importer](scripts/windows/Import-CapCut-ZIP.cmd). Close CapCut before importing, then find the draft under **Projects**. To open the draft automatically after Telegram delivery, run `python main.py --auto --open-capcut`.
 
 Before publishing, test a replacement clip. For AI templates, configure the native AI action in CapCut and try a second photo to verify that it regenerates the After scene at the same beat. [CapCut publishing eligibility](https://www.capcut.com/help/fail-to-post-or-export-templates)
 
@@ -95,23 +95,23 @@ flowchart LR
     Beats --> Review["Studio approval"]
     Review --> Plan["Director and Critic"]
     Beats -->|Unattended CLI| Plan
-    Plan --> Timeline["Blueprint checkpoint"]
+    Plan --> Timeline["Edit plan and checkpoint"]
     Timeline --> Render["Preview and editable assets"]
     Render --> Delivery["ZIP and Telegram"]
 ```
 
-The trend hunter uses public TikTok Creative Center data and YouTube search. The Director uses CapCut benchmarks and local examples in `data/winning_templates.json`. The render, CapCut draft, and exports share `timeline.json`.
+The trend hunter uses public TikTok Creative Center data and YouTube search. The Director uses CapCut benchmarks and local examples in `data/winning_templates.json`. The approved edit is saved in `timeline.json` for the render, CapCut draft, and exports.
 
 | Path | Purpose |
 | --- | --- |
 | `main.py` and `app.py` | CLI and Streamlit entry points |
 | `src/` | Agents, LangGraph workflow, schemas and media tools |
-| `test_*.py` | Regression tests and manual examples |
-| `Import-CapCut-ZIP.cmd` | Windows ZIP importer |
+| `scripts/` and `tests/` | Windows launchers, manual examples and regression tests |
+| `docs/` | [Project documentation](docs/README.md) |
 
 ## 📦 Output and verification
 
-Bundles include slot images, clean backgrounds, audio, a preview video, `timeline.json`, `timeline.fcpxml`, and `timeline_guide.md`. Lyrics and AI modes add their own handoff files. Open the guide or Telegram caption for publishing copy.
+Open the ZIP for the preview video, audio, clean backgrounds, and editable timeline files. The guide and Telegram caption include suggested Vietnamese titles and hashtags. Lyrics and AI modes include their own handoff files.
 
 <details>
 <summary>Recovery, advanced exports, and development checks</summary>
@@ -120,9 +120,9 @@ Bundles include slot images, clean backgrounds, audio, a preview video, `timelin
 python main.py --resume "output/.runs/run-EXAMPLE"
 python main.py --resend-zip "output/capcut_EXAMPLE.zip"
 python main.py --draft-from-zip "output/capcut_EXAMPLE.zip" --draft-root "PATH_TO_DRAFTS"
-python -m unittest -v test_quality_pipeline
+python -m unittest discover -s tests -v
 ```
 
-Resuming uses the saved receipt to avoid repeating a confirmed delivery. Set `KEEP_LATEST_BUNDLES` to change how many generated ZIPs stay local after successful delivery. Run `python test_step1.py input/sample.mp3` to try beat analysis on the sample audio.
+Resuming uses the saved receipt to avoid repeating a confirmed delivery. Set `KEEP_LATEST_BUNDLES` to change how many generated ZIPs stay local after successful delivery. For draft playback checks, see `python main.py --help`; manual audio, blueprint and render examples live in `scripts/examples/`.
 
 </details>
