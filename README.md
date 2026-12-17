@@ -1,4 +1,4 @@
-# Februus — CapCut Template Multi-Agent Pipeline
+# CapCut Template Multi-Agent Pipeline
 
 ![Illustrated Februus workspace in a macOS-style window with progress, storyboard, and a vertical preview](docs/github/social-preview.png)
 
