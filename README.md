@@ -1,17 +1,22 @@
-# CapCut Template Multi-Agent Pipeline
+# Februus — CapCut Template Multi-Agent Pipeline
 
-In Februus Studio, choose **Standard template → Lyrics · one background video** to upload an MP4 or MOV. The selected music excerpt keeps its timed captions. The source video is cropped to 9:16 and repeats if it is shorter than the excerpt. The CapCut draft has one replaceable background video, with music, lyrics, and the opening fade on separate tracks.
+![Februus Creator Workspace — CapCut Template Multi-Agent Pipeline](docs/github/social-preview.png)
 
-![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
-![LangGraph](https://img.shields.io/badge/LangGraph-orchestration-176A54)
-![Pydantic v2](https://img.shields.io/badge/Pydantic-v2-E92063)
-![Librosa](https://img.shields.io/badge/Librosa-audio%20analysis-4357AD)
-![MoviePy](https://img.shields.io/badge/MoviePy-video%20rendering-8A3FAD)
-![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-229ED9)
+[![Stars](https://img.shields.io/github/stars/februus268/capcut-template-agent?style=flat-square&logo=github)](https://github.com/februus268/capcut-template-agent/stargazers)
+[![Forks](https://img.shields.io/github/forks/februus268/capcut-template-agent?style=flat-square&logo=github)](https://github.com/februus268/capcut-template-agent/forks)
+[![Last commit](https://img.shields.io/github/last-commit/februus268/capcut-template-agent/main?style=flat-square&logo=github)](https://github.com/februus268/capcut-template-agent/commits/main/)
+
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-orchestration-176A54?style=flat-square&logo=langchain&logoColor=white)](https://github.com/langchain-ai/langgraph)
+[![Streamlit](https://img.shields.io/badge/Streamlit-studio-C83544?style=flat-square&logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![Pydantic v2](https://img.shields.io/badge/Pydantic-v2-E92063?style=flat-square&logo=pydantic&logoColor=white)](https://docs.pydantic.dev/)
+[![Librosa](https://img.shields.io/badge/Librosa-audio%20analysis-4357AD?style=flat-square)](https://librosa.org/)
+[![MoviePy](https://img.shields.io/badge/MoviePy-video%20rendering-783D93?style=flat-square)](https://github.com/Zulko/moviepy)
+[![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-147EAA?style=flat-square&logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
 
 Turn a trending sound, a YouTube or TikTok link, or a local MP3 into a vertical CapCut production bundle. LangGraph orchestrates audio analysis, creative direction, blueprint review, visual generation, and delivery. Each run produces a timestamped ZIP with editable assets, a ready-to-watch preview, and a beat-timed guide for assembly in CapCut Desktop.
 
-## Key features
+## 🎬 Key features
 
 - **Music approval in Studio.** Before creative direction and rendering, listen to the exact excerpt selected for the draft. The review shows the recording title, source, excerpt range and available tempo or accent details. Confirm the music to continue, or analyze a different link. Photo templates let you confirm the slot count in the same review.
 - **Public Vietnamese music discovery.** Playwright checks TikTok Creative Center’s public Vietnam chart for song titles. yt-dlp filters and downloads unused 12–240 second results, ranking candidates by recency, views per day, and relevance. Searches and ranking favor upbeat cues such as remix, speed up, and beat giật. Selecting `lyric_vibe` starts with lyrical searches and removes the upbeat scoring bonus.
@@ -28,9 +33,10 @@ Turn a trending sound, a YouTube or TikTok link, or a local MP3 into a vertical 
 | --- | --- |
 | **Mẫu thường → Theo xu hướng** (Trend-based) | An editable template shaped by the sound and creative brief. Review the suggested number of replaceable photo slots before rendering. |
 | **Mẫu thường → Lời bài hát** (Timed lyrics) | An editable template with the selected recording’s lyrics aligned to the audio excerpt. Februus can find a song by name and use its Vietnamese timed captions. You can also provide an LRC or SRT file for the exact recording. |
+| **Mẫu thường → Lyric · 1 video nền** (One-clip lyrics) | Upload an MP4 or MOV. The draft uses one replaceable 9:16 background clip, with music, timed lyrics and the opening fade on separate tracks. |
 | **Mẫu AI** (AI authoring) | A one-photo Before/After authoring bundle with an illustrative reveal and `capcut_ai_handoff.json`. The creator sets up the native AI action in CapCut when authoring access is available. |
 
-## System architecture
+## 🧩 System architecture
 
 ```mermaid
 graph TD
@@ -90,7 +96,7 @@ The learner opens CapCut's public library in headless Chromium with the `vi-VN` 
 └── data/                    # Public benchmarks, winning templates, trend history, and daily state
 ```
 
-## Setup
+## 🛠️ Setup
 
 ### 1. Clone and install
 
@@ -146,7 +152,7 @@ Create the bot with BotFather, send `/start` in the destination chat, and read `
 
 Set `OPENAI_FALLBACK_MODELS` to comma-separated chat model IDs from your 9router installation. The brief, Director and Critic try those models in order after retryable upstream errors such as HTTP 503. The Director splits longer fallback blueprints into batches of four scenes and preserves the original slot indices. Check the chat routes in 9router if the console reports that they all failed.
 
-## Usage
+## ▶️ Usage
 
 ### Februus Creator Workspace
 
@@ -256,7 +262,7 @@ If the target folder has a CapCut project index, the exporter registers the draf
 
 The exporter uses the community-maintained pyCapCut draft format. Check the generated project in your installed CapCut version. Keep its `media/` folder where the exporter placed it because the draft contains local media paths. CapCut documents marking clips as replaceable for public templates on Web or Mobile. Creator eligibility and AI-effect restrictions apply to publication. [pyCapCut compatibility](https://pypi.org/project/pycapcut/) · [CapCut replaceable clips](https://www.capcut.com/help/how-to-set-replaceable-material-clips) · [CapCut publishing eligibility](https://www.capcut.com/help/fail-to-post-or-export-templates)
 
-## Output and verification
+## 📦 Output and verification
 
 The full ZIP contains numbered `*_slot.png` images, vignetted JPEGs in `clean_bg/`, `preview_video.mp4`, `audio.mp3` or a trimmed `audio.wav`, the Vietnamese `timeline_guide.md`, `timeline.json`, and `timeline.fcpxml`. The lightweight Telegram ZIP replaces the rendered PNGs with high-quality JPEGs and updates the guide and both timeline files to match. [Telegram sendDocument](https://core.telegram.org/bots/api#senddocument)
 
