@@ -19,7 +19,7 @@ Turn a trending sound, a YouTube or TikTok link, or a local MP3 into a vertical 
 ## 🎬 Key features
 
 - **Music approval in Studio.** Before creative direction and rendering, listen to the exact excerpt selected for the draft. The review shows the recording title, source, excerpt range and available tempo or accent details. Confirm the music to continue, or analyze a different link. Photo templates let you confirm the slot count in the same review.
-- **Public Vietnamese music discovery.** Playwright checks TikTok Creative Center’s public Vietnam chart for song titles. yt-dlp filters and downloads unused 12–240 second results, ranking candidates by recency, views per day, and relevance. Searches and ranking favor upbeat cues such as remix, speed up, and beat giật. Selecting `lyric_vibe` starts with lyrical searches and removes the upbeat scoring bonus.
+- **Public Vietnamese music discovery.** Playwright checks TikTok Creative Center’s public Vietnam chart for song titles. yt-dlp filters and downloads unused 12–240 second results, ranking candidates by recency, views per day, and relevance. Searches and ranking favor upbeat cues such as remix, speed up, and punchy beat edits. Selecting `lyric_vibe` starts with lyrical searches and removes the upbeat scoring bonus.
 - **Continuous music and dynamic velocity pacing.** Automatic discovery screens titles and tags for editing tutorials, checks metadata for trend compilations and separate-song tracklists, and skips disruptive silence in the selected excerpt. Dedicated mashups remain eligible. The analyzer prefers the highest-energy 24-second stretch without sustained gaps and keeps shorter sources whole. Trimmed audio fades in and out while preserving the beat and clip timing. Librosa looks for bass accents and energy rises, with the strongest eligible onset as a fallback. Rapid post-drop cuts favor 0.45–0.85-second beat intervals.
 - **Skill-driven direction and self-correction.** 9router returns a Pydantic v2 blueprint with one scene per beat slot. The Director prioritizes a creator-supplied concept and uses trend context and BPM to guide scene selection and pacing. Markdown skills define analog photography, Vietnamese Gen-Z copy, safe-zone typography, and review criteria. The Critic checks pacing and banned wording, applies at most one structured revision, and validates the revised fields before rendering.
 - **Publishing suggestions and creator feedback.** The Director generates three Vietnamese CapCut search titles and five relevant hashtags. The Telegram caption and timeline guide surface the copy for publishing. The Director also draws on curated examples of successful hooks, pacing, and scene structure.
@@ -31,10 +31,10 @@ Turn a trending sound, a YouTube or TikTok link, or a local MP3 into a vertical 
 
 | Studio option | What Februus prepares |
 | --- | --- |
-| **Mẫu thường → Theo xu hướng** (Trend-based) | An editable template shaped by the sound and creative brief. Review the suggested number of replaceable photo slots before rendering. |
-| **Mẫu thường → Lời bài hát** (Timed lyrics) | An editable template with the selected recording’s lyrics aligned to the audio excerpt. Februus can find a song by name and use its Vietnamese timed captions. You can also provide an LRC or SRT file for the exact recording. |
-| **Mẫu thường → Lyric · 1 video nền** (One-clip lyrics) | Upload an MP4 or MOV. The draft uses one replaceable 9:16 background clip, with music, timed lyrics and the opening fade on separate tracks. |
-| **Mẫu AI** (AI authoring) | A one-photo Before/After authoring bundle with an illustrative reveal and `capcut_ai_handoff.json`. The creator sets up the native AI action in CapCut when authoring access is available. |
+| **Standard template → Trend-based** | An editable template shaped by the sound and creative brief. Review the suggested number of replaceable photo slots before rendering. |
+| **Standard template → Lyrics** | An editable template with the selected recording’s lyrics aligned to the audio excerpt. Februus can find a song by name and use its Vietnamese timed captions. You can also provide an LRC or SRT file for the exact recording. |
+| **Standard template → Lyrics · one background video** | Upload an MP4 or MOV. The draft uses one replaceable 9:16 background clip, with music, timed lyrics and the opening fade on separate tracks. |
+| **AI template** | A one-photo Before/After authoring bundle with an illustrative reveal and `capcut_ai_handoff.json`. The creator sets up the native AI action in CapCut when authoring access is available. |
 
 ## 🧩 System architecture
 
@@ -75,7 +75,7 @@ The brief uses up to 10 available comments. YouTube requests top-ranked comments
 python main.py --learn
 ```
 
-The learner opens CapCut's public library in headless Chromium with the `vi-VN` locale. It samples **giật giật**, **biến hình**, **photo dump**, **beat sync**, **beat sync with photos**, and **lyric video**, then verifies each candidate's template ID. `data/capcut_benchmarks.json` keeps distinct references across refreshes and records usage, duration, clip count and audio title when published. The Director prioritizes references that fit the video's rhythm and archetype, with a cap of three references per collection in the prompt. [Giật giật](https://www.capcut.com/vi-vn/explore/giat-giat) · [Biến hình](https://www.capcut.com/vi-vn/explore/trend-bien-hinh) · [Photo dump](https://www.capcut.com/vi-vn/explore/photo-dump) · [Beat Sync](https://www.capcut.com/explore/beat-sync-templates) · [Beat Sync With Photos](https://www.capcut.com/explore/beat-sync-with-photos) · [Lyric Video](https://www.capcut.com/explore/free-lyric-video-template)
+The learner opens CapCut's public library in headless Chromium with the `vi-VN` locale. It samples **rapid beat cuts**, **transformations**, **photo dumps**, **beat sync**, **photo beat sync**, and **lyric videos**, then verifies each candidate's template ID. `data/capcut_benchmarks.json` keeps distinct references across refreshes and records usage, duration, clip count and audio title when published. The Director prioritizes references that fit the video's rhythm and archetype, with a cap of three references per collection in the prompt. [Rapid beat cuts](https://www.capcut.com/vi-vn/explore/giat-giat) · [Transformations](https://www.capcut.com/vi-vn/explore/trend-bien-hinh) · [Photo dump](https://www.capcut.com/vi-vn/explore/photo-dump) · [Beat Sync](https://www.capcut.com/explore/beat-sync-templates) · [Beat Sync With Photos](https://www.capcut.com/explore/beat-sync-with-photos) · [Lyric Video](https://www.capcut.com/explore/free-lyric-video-template)
 
 `--daily` attempts the refresh at most once every seven calendar days. A failed refresh keeps the previous sample and the production job continues. Run `--learn` anytime to request a fresh sample. The Director ranks up to six references by style, duration per clip, clip count and popularity. It uses public keyword labels as style cues and writes original hooks, visuals and publishing titles.
 
@@ -156,21 +156,21 @@ Set `OPENAI_FALLBACK_MODELS` to comma-separated chat model IDs from your 9router
 
 ### Februus Creator Workspace
 
-On Windows, start `run_ui.bat` to open Februus. Choose **Tự động** for automatic discovery or **Dán link** to use a specific recording. Add an optional creative brief and select a template mode in the left pane.
+On Windows, start `run_ui.bat` to open Februus. Select **EN** in the header to follow the English labels below. Choose **Auto** for automatic discovery or **Paste a link** to use a specific recording. Add an optional creative brief and select a template mode in the left pane.
 
-Use **VI / EN** in the header to switch the workspace language. Vietnamese is the default, and the English UI can be opened directly with `?lang=EN`. Generated Vietnamese hooks, lyrics, and SEO copy keep their original language. Open **⋮** to choose **System**, **Light**, or **Dark**. Februus follows the system appearance by default.
+Generated Vietnamese hooks, lyrics, and SEO copy keep their original language. Open **⋮** to choose **System**, **Light**, or **Dark**. Februus follows the system appearance by default.
 
-The center shows live LangGraph progress, CapCut SEO suggestions, and the timed storyboard. The right pane has a 9:16 monitor, FCPXML and ZIP downloads, the Telegram receipt, and the CapCut draft folder action. Use **Lượt chạy đã lưu** and **Thử lại từ bước lỗi** to resume a checkpoint.
+The center shows live LangGraph progress, CapCut SEO suggestions, and the timed storyboard. The right pane has a 9:16 monitor, FCPXML and ZIP downloads, the Telegram receipt, and the CapCut draft folder action. Use **Saved runs** and **Retry from failed step** to resume a checkpoint.
 
-For **Mẫu thường → Lời bài hát**, enter the song name under **Tự động** or paste the exact recording under **Dán link**. If the recording has no readable Vietnamese timed captions, use another upload or attach a UTF-8 `.lrc` or `.srt` in link mode. The ZIP includes `lyrics.srt`, rebased to the excerpt, and imports as an editable CapCut lyrics layer.
+For **Standard template → Lyrics**, enter the song name in **Auto** mode or select **Paste a link** to supply the exact recording. If the recording has no readable Vietnamese timed captions, use another upload or attach a UTF-8 `.lrc` or `.srt` in link mode. The ZIP includes `lyrics.srt`, rebased to the excerpt, and imports as an editable CapCut lyrics layer.
 
-For **Mẫu thường**, click **Phân tích & đề xuất** to choose the audio and analyze its beats. Review **Số ảnh** in the center pane. **Tự động** proposes a count based on the theme and analyzed rhythm, with up to 19 for an energetic multi-angle showcase. Choose a different count if needed, then click **Xác nhận và dựng**. The draft uses the approved count, and the original audio excerpt is preserved. Pending reviews remain available in saved runs.
+For a **Standard template** with replaceable photos, click **Analyze and suggest** to select the audio and analyze its beats. Review the excerpt and the **Photo count** in the center pane. **Auto** proposes a count based on the theme and rhythm, with up to 19 for an energetic multi-angle showcase. Adjust the count if needed, then click **Confirm music and render**. The draft uses the approved count, and the original audio excerpt is preserved. Pending reviews remain available in saved runs.
 
-For **Mẫu AI**, choose **Tự động theo trend**, **Ảnh AI**, or **Video AI từ ảnh**, then click **Chuẩn bị mẫu AI**. The Studio shows a copyable CapCut prompt, suggested models, and the exact After cue and duration. The bundle and imported draft carry `capcut_ai_handoff.json` with the reference photo and instructions. The draft opens in CapCut Desktop after confirmed Telegram delivery when Februus runs on Windows with CapCut installed.
+For an **AI template**, choose **Auto by trend**, **AI image**, or **AI video from photo**, then click **Prepare AI template**. The Studio shows a copyable CapCut prompt, suggested models, and the exact After cue and duration. The bundle and imported draft carry `capcut_ai_handoff.json` with the reference photo and instructions. The draft opens in CapCut Desktop after confirmed Telegram delivery when Februus runs on Windows with CapCut installed.
 
 The After clip in the draft is illustrative. Use a model available on your account to generate the After media. In a CapCut authoring flow that supports binding an AI effect to one replaceable photo, test with a second, visibly different photo and verify that CapCut regenerates After at the same beat. [CapCut AI Image](https://www.capcut.com/resource/text-to-image-with-capcut-generate-refine-and-export-images) · [Image to video](https://www.capcut.com/resource/turn-image-into-ai-video) · [CapCut publishing limits](https://www.capcut.com/help/why-can-not-i-publish-the-template)
 
-To import a ZIP downloaded from Telegram, open **Nhập ZIP vào CapCut** below the preview, select or drop the ZIP, and click **Nhập draft**. Close CapCut before importing so the draft can be registered under **Projects**. If it was open, close it and click **Nhập draft** again with the same ZIP to finish registration. The web importer and Windows launcher use the same draft pipeline and reuse an existing draft for the same ZIP.
+To import a ZIP downloaded from Telegram, open **Import ZIP into CapCut** below the preview, select or drop the ZIP, and click **Import draft**. Close CapCut before importing so the draft can be registered under **Projects**. If it was open, close it and click **Import draft** again with the same ZIP to finish registration. The web importer and Windows launcher use the same draft pipeline and reuse an existing draft for the same ZIP.
 
 Install dependencies with `python -m pip install -r requirements.txt`. The draft actions on Windows also use `requirements-capcut.txt` and an initialized CapCut project library. The studio binds to loopback on the local PC.
 
@@ -188,7 +188,7 @@ The launchers are local files ignored by Git. In a fresh clone, the CLI commands
 
 ### Override the creative direction in the CLI
 
-`--archetype` overrides the Director’s creative style for an automatic run, custom link, local MP3, or daily run. Available values are `ai_transformation`, `ai_video_motion`, `pure_beat_sync`, `hook_only`, and `lyric_vibe`. Omit it to let the Director choose. The CLI’s `lyric_vibe` supplies an editorial direction. Choose **Mẫu thường → Lời bài hát** in Februus to find and align the recording’s timed lyrics. Choose **Mẫu AI** in Februus for the native-effect authoring handoff.
+`--archetype` overrides the Director’s creative style for an automatic run, custom link, local MP3, or daily run. Available values are `ai_transformation`, `ai_video_motion`, `pure_beat_sync`, `hook_only`, and `lyric_vibe`. Omit it to let the Director choose. The CLI’s `lyric_vibe` supplies an editorial direction. Choose **Standard template → Lyrics** in Februus to find and align the recording’s timed lyrics. Choose **AI template** in Februus for the native-effect authoring handoff.
 
 ```sh
 python main.py --auto --archetype hook_only
@@ -201,10 +201,10 @@ In `run_auto.bat`, pick a style by number or press **Enter** for **0 · Auto**.
 Replace `VIDEO_ID` with the ID of a public YouTube video, or pass a public TikTok video link to `--url`. Use audio you have permission to download and reuse.
 
 ```sh
-python main.py --url "https://www.youtube.com/watch?v=VIDEO_ID" --idea "biến thành Iron Man"
+python main.py --url "https://www.youtube.com/watch?v=VIDEO_ID" --idea "Turn the subject into a futuristic armored hero"
 python main.py --url "https://www.tiktok.com/@CREATOR/video/VIDEO_ID"
-python main.py --idea "chỉ chuyển ảnh theo beat không chữ"
-python main.py --idea "ảnh chill đêm Sài Gòn"
+python main.py --idea "Cut between photos on the beat with no text"
+python main.py --idea "A relaxed Saigon night photo dump"
 ```
 
 A URL bypasses the generic trend search and can be reused for another concept. An idea alone uses automatic discovery. In the interactive launcher, leave both prompts blank for a regular auto run. Linked videos, automatically discovered tracks, and local MP3s accept source audio from 12 to 240 seconds. The finished audio lasts 24 seconds when the source is at least that long.
