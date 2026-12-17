@@ -522,10 +522,13 @@ def _write_guide(
         if timeline.seo_hashtags:
             lines.extend(("**Hashtag gợi ý**", "", f"`{' '.join(timeline.seo_hashtags)}`", ""))
         lines.extend(("## Thông tin dựng", ""))
+    selection = timeline.edit_selection
+    selected_profile = (f"**Phương án dựng** — `{selection.profile}`",) if selection else ()
     lines.extend((
         f"**Chủ đề** — {_markdown_text(timeline.theme)}",
         f"**Archetype** — `{timeline.archetype}`",
         f"**Gợi ý CapCut** — {_markdown_text(timeline.capcut_ai_effect_tip)}",
+        *selected_profile,
         "",
         "1. Tạo dự án dọc 9:16, 1080 × 1920, 30 fps.",
         f"2. Đặt `{timeline.audio}` ở frame 0. Dùng các mốc frame dưới đây để canh ảnh.",

@@ -442,9 +442,19 @@ class QualityPipelineTests(unittest.TestCase):
                 self.assertGreater(video.get_frame(0.75).max(), 150)
             if find_spec("pycapcut") is not None:
                 from src.tools.capcut_draft import export_draft
+                from src.tools.draft_quality import QUALITY_NAME, validate_generated_draft
 
                 draft = export_draft(timeline, folder / "drafts", "lyrics", audio)
                 project = json.loads((draft / "draft_content.json").read_text(encoding="utf-8"))
+                self.assertEqual(json.loads((draft / QUALITY_NAME).read_bytes())["structure"], "passed")
+                project["materials"]["video_effects"].append({"id": "external"})
+                with self.assertRaisesRegex(ValueError, "catalog resources"):
+                    validate_generated_draft(project, timeline, draft, draft)
+                project["materials"]["video_effects"].clear()
+                music = next(track for track in project["tracks"] if track["name"] == "Nhạc")
+                music["segments"][0]["target_timerange"]["start"] = 10
+                with self.assertRaisesRegex(ValueError, "continuous clip"):
+                    validate_generated_draft(project, timeline, draft, draft)
                 track = next(track for track in project["tracks"] if track["name"] == "Lời bài hát")
                 self.assertEqual(
                     [(c["target_timerange"]["start"], c["target_timerange"]["duration"]) for c in track["segments"]],
@@ -538,12 +548,22 @@ class QualityPipelineTests(unittest.TestCase):
                     self.assertIn(name, archive.namelist())
             if find_spec("pycapcut") is not None:
                 from src.tools.capcut_draft import draft_from_bundle
+                from src.tools.draft_quality import PLAYBACK_NAME, record_playback
 
                 draft = draft_from_bundle(archive_path, folder / "drafts")
                 imported = CapCutAIHandoff.model_validate_json((draft / AI_HANDOFF_NAME).read_bytes())
                 self.assertEqual(imported.prompt, handoff.prompt)
                 for name in (imported.sample_photo, imported.demo_after_image, imported.audio):
                     self.assertTrue((draft / name).is_file())
+                self.assertFalse((draft / PLAYBACK_NAME).exists())
+                with self.assertRaisesRegex(ValueError, "visibly different"):
+                    record_playback(draft, second_photo=draft / imported.sample_photo)
+                second_photo = folder / "photo-b.png"
+                with Image.new("RGB", (90, 160), "white") as image:
+                    image.save(second_photo)
+                receipt = json.loads(record_playback(draft, second_photo=second_photo).read_bytes())
+                self.assertEqual(receipt["result"], "creator_confirmed_native_regeneration")
+                self.assertEqual(receipt["after_start_frame"], 120)
 
     def test_studio_opens_exact_ai_bundle_only_after_delivery(self):
         from src.tools import studio_jobs
@@ -747,6 +767,41 @@ class QualityPipelineTests(unittest.TestCase):
         self.assertEqual((lyric.slots[1].transition, lyric.slots[1].motion), ("soft_zoom_blend", "soft_breathe"))
         self.assertEqual(lyric.slots[0].motion, "none")
         self.assertEqual(lyric.slots[-1].transition, "hard_cut")
+
+    def test_edit_comparison_keeps_all_approved_slots_and_reports_public_references(self):
+        from src.tools import edit_planner
+
+        boundaries = [10., 12., *(12. + i for i in range(1, 18)), 31.]
+        slots = [BeatSlot(index=i, start_time=start, end_time=end, duration=end - start)
+                 for i, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1)]
+        blueprint = TemplateBlueprint(theme="Khoe siêu xe", archetype="pure_beat_sync", scenes=[
+            SceneBlueprint(slot_index=slot.index, description="Xe", visual_prompt="Car", text_hook_vi="",
+                           capcut_transition="hard_cut", capcut_effect="none") for slot in slots
+        ])
+        benchmark = capcut_learner.TemplateBenchmark(
+            template_id="1234567890123456789", url="https://www.capcut.com/template-detail/1234567890123456789",
+            query="giật giật", title="Khoe siêu xe", duration_seconds=21., slot_count=19,
+        )
+        state: AgentState = {
+            "slots": slots, "blueprint": blueprint, "bpm": 140., "directed_effects": True,
+            "main_drop_timestamp": 12., "strong_beat_timestamps": [14., 17., 20., 22., 25., 28.],
+        }
+        with (
+            patch.object(edit_planner, "load_benchmark_library",
+                         return_value=capcut_learner.BenchmarkLibrary(templates=[benchmark])),
+            patch.object(edit_planner, "load_edit_observations", return_value={}),
+        ):
+            result = edit_planner.select_edit(state)
+        selection = result["edit_selection"]
+        self.assertEqual(selection.profile, "beat_accents")
+        self.assertEqual(set(selection.scores), {"director", "beat_accents", "clean_holds"})
+        self.assertEqual(selection.reference_ids, [benchmark.template_id])
+        timeline = build_timeline(slots, blueprint, "audio.wav", {**state, **result})
+        self.assertEqual(len(timeline.slots), 19)
+        self.assertEqual([slot.start_frame for slot in timeline.slots], [round((t - 10.) * 30) for t in boundaries[:-1]])
+        self.assertEqual(timeline.slots[1].motion, "beat_pump")
+        self.assertEqual(timeline.slots[1].accent, "main_drop")
+        self.assertEqual(Timeline.model_validate_json(timeline.model_dump_json()).edit_selection, selection)
 
     def test_fast_lyric_edit_uses_beat_keyframes_without_adding_photo_slots(self):
         slots = [BeatSlot(index=i + 1, start_time=i * 6., end_time=(i + 1) * 6., duration=6.)
@@ -972,7 +1027,7 @@ class QualityPipelineTests(unittest.TestCase):
         self.assertEqual(directories[0], directories[1])
 
     def test_resume_only_missing_slots_then_retry_existing_zip(self):
-        source = Path(__file__).resolve().parent / "input" / "sample.mp3"
+        source = Path(__file__).resolve().parents[1] / "input" / "sample.mp3"
         state: AgentState = {"audio_path": source, "theme": "Mưa đêm", "open_capcut_after_delivery": True}
         state.update(beat_analyzer_node(state))
         self.assertEqual(state["slots"][0].start_time, 0)

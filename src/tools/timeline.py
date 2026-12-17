@@ -7,7 +7,7 @@ from typing import Literal, cast
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from src.schemas.state import MOTION_ARCHETYPES, AgentState, BeatSlot, SeoHashtag, SeoTitle, TemplateBlueprint
+from src.schemas.state import MOTION_ARCHETYPES, AgentState, BeatSlot, EditSelection, SeoHashtag, SeoTitle, TemplateBlueprint
 from src.tools.beat_analyzer import RAPID_SLOT_SECONDS
 from src.tools.edit_effects import (
     ACCENT_MOTIONS, ACCENT_TRANSITIONS, BEAT_ACCENT_FRAMES, FLASH_SECONDS,
@@ -60,6 +60,7 @@ class Timeline(BaseModel):
     archetype: str
     template_kind: Literal["standard", "capcut_ai"] = "standard"
     directed_effects: bool = False
+    edit_selection: EditSelection | None = None
     capcut_ai_effect_tip: str
     seo_titles: list[SeoTitle] = Field(default_factory=list)
     seo_hashtags: list[SeoHashtag] = Field(default_factory=list)
@@ -186,7 +187,9 @@ def build_timeline(
     main_drop_frame = round((main_drop - origin) * FPS) if main_drop is not None else None
     directed = state.get("directed_effects", False)
     lyric_video = bool(state.get("lyric_background_source"))
-    remix_beats = [] if lyric_video else _remix_beats(state, blueprint, origin)
+    selection = state.get("edit_selection")
+    profile = selection.profile if selection else "director"
+    remix_beats = [] if lyric_video or profile == "clean_holds" else _remix_beats(state, blueprint, origin)
     energetic = (bool(remix_beats) or blueprint.archetype in MOTION_ARCHETYPES or blueprint.archetype == "pure_beat_sync"
                  or (blueprint.archetype == "hook_only" and state.get("copy_archetype") == "upbeat"))
     track = state.get("trend_track")
@@ -224,6 +227,24 @@ def build_timeline(
                     reveal=blueprint.archetype == "ai_transformation" and i % 2 == 1,
                     theme_default=theme_default,
                 )
+                if profile == "beat_accents":
+                    if accent == "main_drop":
+                        transition, motion = "zoom_match", "beat_pump"
+                    elif i > 1 and accent in {"strong_beat", "energy_rise"}:
+                        edit = palette[1][(i - 1) % len(palette[1])] if palette else ("push_up", "snap_pan")
+                        transition, motion = edit
+                    else:
+                        transition = "hard_cut"
+                    if transition in LIGHT_TRANSITIONS and (
+                        start - last_flash < FPS or accent not in {"energy_rise", "main_drop"}
+                    ):
+                        transition = "hard_cut"
+                elif profile == "clean_holds":
+                    transition, motion = "hard_cut", "none"
+                    if accent == "main_drop" or (i % 3 == 0 and end - start >= FPS):
+                        transition, motion = "soft_zoom_blend", "micro_pull"
+                if transition != "hard_cut" and transition == edit_slots[-1].transition:
+                    transition = "hard_cut"
             if transition in LIGHT_TRANSITIONS:
                 last_flash = start
         elif i and any(word in scene.capcut_transition.casefold() for word in ("dissolve", "crossfade")):
@@ -277,6 +298,7 @@ def build_timeline(
         theme=blueprint.theme, archetype=blueprint.archetype,
         template_kind=state.get("template_kind", "standard"),
         directed_effects=directed,
+        edit_selection=selection,
         capcut_ai_effect_tip=blueprint.capcut_ai_effect_tip,
         seo_titles=blueprint.seo_titles, seo_hashtags=blueprint.seo_hashtags,
         trend_source=state.get("trend_source"), trend_url=state.get("trend_url"),

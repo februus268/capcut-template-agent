@@ -203,7 +203,17 @@ class LyricCue(BaseModel):
         return self
 
 
+EditProfile = Literal["director", "beat_accents", "clean_holds"]
+
+
+class EditSelection(BaseModel):
+    profile: EditProfile
+    scores: dict[EditProfile, float]
+    reference_ids: list[str] = Field(default_factory=list)
+
+
 class AgentState(TypedDict):
+    edit_selection: NotRequired[EditSelection]
     template_kind: NotRequired[Literal["standard", "capcut_ai"]]
     capcut_ai_media: NotRequired[CapCutAIMedia]
     review_image_count: NotRequired[bool]

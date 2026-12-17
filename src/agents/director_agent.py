@@ -17,6 +17,7 @@ from src.schemas.state import (
 from src.skills import load_skill
 from src.tools.capcut_ai import choose_capcut_ai_media
 from src.tools.capcut_learner import load_benchmark_library
+from src.tools.edit_planner import load_edit_observations
 from src.tools.edit_effects import MOTIONS, TRANSITIONS
 from src.tools.llm import StructuredOutputError, invoke_structured, run_9router_request
 
@@ -141,12 +142,15 @@ def _capcut_references(
     ))
     # Keep the most relevant references but leave room for neighboring styles.
     chosen = []
+    observations = load_edit_observations()
     counts: dict[str, int] = {}
     for item in items:
         if counts.get(item.query, 0) >= 3:
             continue
         chosen.append({**item.model_dump(exclude={"template_id", "url"}, exclude_none=True),
                        "inferred_edit_cues": item.edit_cues()})
+        if observation := observations.get(item.template_id):
+            chosen[-1]["creator_observed_edit"] = observation.model_dump(exclude_none=True)
         counts[item.query] = counts.get(item.query, 0) + 1
         if len(chosen) == 6:
             break

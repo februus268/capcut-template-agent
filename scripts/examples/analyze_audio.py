@@ -15,7 +15,7 @@ def main() -> int:
         "audio_path",
         type=Path,
         nargs="?",
-        default=Path(__file__).resolve().parent / "input" / "sample.mp3",
+        default=Path(__file__).resolve().parents[2] / "input" / "sample.mp3",
         help="MP3 to analyze (default: input/sample.mp3)",
     )
     args = parser.parse_args()

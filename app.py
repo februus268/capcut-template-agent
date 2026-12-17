@@ -27,6 +27,7 @@ STAGE_LABELS = (
     ("packager_delivery", ("Đóng gói & gửi", "Package and deliver"), ("Tạo ZIP và xác nhận qua Telegram", "Create the ZIP and confirm Telegram delivery")),
 )
 SOURCES = {"auto": ("Tự động", "Auto"), "link": ("Dán link", "Paste a link")}
+SLOT_IMAGE = re.compile(r"(\d+)_slot\.(png|jpe?g)", re.IGNORECASE)
 TEMPLATE_TYPES = {"standard": ("Mẫu thường", "Standard template"), "capcut_ai": ("Mẫu AI", "AI template")}
 STYLES = {"trend": ("Theo xu hướng", "Trend-based"), "lyrics": ("Lời bài hát", "Lyrics"),
           "lyrics_clip": ("Lyric · 1 video nền", "Lyrics · one background video")}
@@ -140,10 +141,16 @@ def select_run(directory: Path) -> None:
 @st.cache_data(max_entries=8, show_spinner=False)
 def zip_member(path: Path, revision: int, name: str) -> bytes | None:
     with ZipFile(path) as bundle:
-        names = bundle.namelist()
-        if name == "first_slot":
-            name = next((entry for entry in sorted(names) if re.fullmatch(r"\d+_slot\.(png|jpe?g)", entry)), "")
-        return bundle.read(name) if name in names else None
+        try:
+            return bundle.read(name)
+        except KeyError:
+            return None
+
+
+@st.cache_data(max_entries=16, show_spinner=False)
+def zip_scenes(path: Path, revision: int) -> list[str]:
+    with ZipFile(path) as bundle:
+        return [name for name in bundle.namelist() if SLOT_IMAGE.fullmatch(name)]
 
 
 @st.cache_resource(max_entries=2, show_spinner=False)
@@ -154,21 +161,21 @@ def zip_bytes(path: Path, revision: int) -> bytes:
 def render_storyboard(state: AgentState) -> None:
     blueprint = state.get("blueprint")
     slots = state.get("slots", [])
-    st.html('<div class="section-heading"><h3>CapCut SEO</h3></div>')
-    if blueprint and (blueprint.seo_titles or blueprint.seo_hashtags):
-        titles = "".join(f"<li>{escape(title)}</li>" for title in blueprint.seo_titles)
-        tags = " ".join(escape(tag) for tag in blueprint.seo_hashtags)
-        st.html(f'<div class="seo"><ul>{titles}</ul><p>{tags}</p></div>')
-    else:
-        st.caption(tr("Tiêu đề và hashtag sẽ hiện khi kịch bản có gợi ý SEO.",
-                      "Suggested titles and hashtags appear when the edit plan includes them."))
-
-    st.html('<div class="section-heading"><h3>Storyboard</h3></div>')
     if not blueprint or not slots:
-        st.caption(tr("Các cảnh sẽ hiện sau bước rà soát.", "Scenes appear after review."))
         return
     scenes = {scene.slot_index: scene for scene in blueprint.scenes}
     clip_start = slots[0].start_time
+    duration = slots[-1].end_time - clip_start
+    minutes, tenths = divmod(round(duration * 10), 600)
+    count = tr(f"{len(slots)} cảnh", f"{len(slots)} scenes")
+    blocks = "".join(
+        f'<i style="flex-grow:{slot.duration:.6f}"></i>' for slot in slots
+    )
+    st.html(
+        f'<div class="section-heading"><h3>Storyboard</h3><span>{count} · {duration:.1f}s</span></div>'
+        f'<div class="cut-overview" aria-hidden="true"><div>{blocks}</div>'
+        f'<span>0:00</span><span>{minutes}:{tenths / 10:04.1f}</span></div>'
+    )
     rows: list[str] = []
     for slot in slots:
         scene = scenes.get(slot.index)
@@ -183,6 +190,10 @@ def render_storyboard(state: AgentState) -> None:
         )
     label = tr("Các cảnh theo thứ tự", "Scenes in order")
     st.html(f'<ol class="storyboard" tabindex="0" aria-label="{label}">{"".join(rows)}</ol>')
+    if blueprint.seo_titles or blueprint.seo_hashtags:
+        with st.expander("CapCut SEO", icon=":material/search:", key="seo_details"):
+            st.code("\n".join([*blueprint.seo_titles, " ".join(blueprint.seo_hashtags)]).strip(), language=None,
+                    wrap_lines=True)
 
 
 def open_draft(archive: Path, *, editor: bool = False) -> None:
@@ -358,21 +369,24 @@ def production() -> None:
             f'<span>{progress}</span></div>'
             f'<div class="pipeline-meter" aria-hidden="true">{segments}</div></div>'
         )
+        if job and job.error:
+            st.error(job.error)
+        if directory and review_pending:
+            review_inputs(directory, state, music=music_pending, photos=photos_pending, running=running)
         rows: list[str] = []
         for (_, label, description), status in zip(STAGE_LABELS, statuses, strict=True):
             icon, status_text = JOB_STATES[status]
             active = entrance if status == "running" else ""
             detail = f"<small>{tr(*description)}</small>" if status == "running" else ""
-            rows.append(f'<li class="stage {status}{active}"><b class="stage-icon" aria-hidden="true">{icon}</b>'
+            current = ' aria-current="step"' if status == "running" else ""
+            rows.append(f'<li class="stage {status}{active}"{current}><b class="stage-icon" aria-hidden="true">{icon}</b>'
                         f'<div><strong>{tr(*label)}</strong>{detail}</div><span>{tr(*status_text)}</span></li>')
         steps_label = tr("Các bước tạo mẫu", "Template creation steps")
         st.html(f'<ol class="stepper" aria-label="{steps_label}">{"".join(rows)}</ol>')
-        if job and job.error:
-            st.error(job.error)
-        if directory and review_pending:
-            review_inputs(directory, state, music=music_pending, photos=photos_pending, running=running)
-        elif job and not job.running and not complete and (job.error or state):
-            if st.button(tr("Thử lại từ bước lỗi", "Retry from failed step"), icon=":material/refresh:", key="retry", type="primary"):
+        if job and not review_pending and not job.running and not complete and (job.error or state):
+            action = (tr("Thử lại từ bước lỗi", "Retry from failed step") if job.error
+                      else tr("Tiếp tục lượt chạy", "Resume run"))
+            if st.button(action, icon=":material/refresh:", key="retry", type="primary"):
                 try:
                     jobs().start(directory=directory)
                     st.rerun()
@@ -382,21 +396,46 @@ def production() -> None:
             st.caption(tr(f"Đã xác nhận {count} ô thay ảnh.", f"Confirmed {count} replaceable slots."))
         if state.get("approved_music"):
             st.caption(tr("Đã xác nhận đoạn nhạc.", "Music excerpt confirmed."))
+        if selection := state.get("edit_selection"):
+            names = {
+                "director": tr("Bản Director", "Director's edit"),
+                "beat_accents": tr("Nhấn theo beat", "Beat accents"),
+                "clean_holds": tr("Giữ cảnh, ít hiệu ứng", "Clean holds"),
+            }
+            st.caption(tr(f"Phương án dựng · {names[selection.profile]}", f"Selected edit · {names[selection.profile]}"))
         render_storyboard(state)
 
 
-def render_monitor(archive: Path | None, revision: int, asset_dir: Path | None, *, video: bool) -> None:
+def render_monitor(
+    archive: Path | None, revision: int, asset_dir: Path | None, *, video: bool, run_key: str,
+) -> None:
     media: bytes | None = None
+    scene_number: int | None = None
     try:
-        if archive:
-            media = zip_member(archive, revision, "preview_video.mp4" if video else "first_slot")
-        if media is None and asset_dir and asset_dir.is_dir():
-            local = asset_dir / "preview_video.mp4" if video else next(
-                (path for path in sorted(asset_dir.glob("*_slot.*"))
-                 if path.suffix.lower() in {".png", ".jpg", ".jpeg"}), None
-            )
-            if local and local.is_file():
+        if video:
+            media = zip_member(archive, revision, "preview_video.mp4") if archive else None
+            if media is None and asset_dir and (local := asset_dir / "preview_video.mp4").is_file():
                 media = local.read_bytes()
+        else:
+            local_scenes = {}
+            archive_scenes = {}
+            if asset_dir and asset_dir.is_dir():
+                for path in sorted(asset_dir.glob("*_slot.*")):
+                    if (match := SLOT_IMAGE.fullmatch(path.name)) and path.is_file():
+                        local_scenes[int(match[1])] = path
+            if archive:
+                archive_scenes = {int(name.split("_", 1)[0]): name for name in zip_scenes(archive, revision)}
+            scenes = sorted(local_scenes.keys() | archive_scenes.keys())
+            if scenes:
+                scene_number = st.selectbox(
+                    tr("Cảnh xem trước", "Preview scene"), scenes,
+                    format_func=lambda number: tr(f"Cảnh {number:02d}", f"Scene {number:02d}"),
+                    key=f"preview_scene_{run_key}",
+                )
+                if archive and scene_number in archive_scenes:
+                    media = zip_member(archive, revision, archive_scenes[scene_number])
+                elif scene_number in local_scenes:
+                    media = local_scenes[scene_number].read_bytes()
     except (OSError, BadZipFile, ValueError) as exc:
         st.warning(f"{tr('Chưa đọc được bản xem trước.', 'Could not read the preview.')} {exc}")
     with st.container(key="monitor_frame", gap=None):
@@ -405,10 +444,12 @@ def render_monitor(archive: Path | None, revision: int, asset_dir: Path | None, 
                      alt=tr("Bản dựng theo nhạc của mẫu CapCut đang chọn", "Preview of the selected CapCut template with audio"))
         elif media:
             st.image(media, width="stretch",
-                     alt=tr("Cảnh đầu tiên của mẫu CapCut đang chọn", "First scene of the selected CapCut template"))
+                     alt=tr(f"Cảnh {scene_number} của mẫu CapCut đang chọn",
+                            f"Scene {scene_number} of the selected CapCut template"))
         else:
             label = tr("Chưa có video", "No video yet") if video else tr("Chưa có ảnh", "No image yet")
-            st.html(f'<div class="preview-empty"><span>{label}</span></div>')
+            st.html(f'<div class="preview-empty"><div class="monitor-guide" aria-hidden="true"></div>'
+                    f'<span>{label}</span></div>')
 
 
 def show_ai_handoff(handoff: CapCutAIHandoff) -> None:
@@ -461,19 +502,19 @@ def monitor() -> None:
         except (OSError, BadZipFile, ValueError) as exc:
             st.warning(f"{tr('Chưa đọc được tệp xuất.', 'Could not read the export.')} {exc}")
         first, second = st.columns(2, gap="small")
-        first.download_button(tr("Tải .fcpxml", "Download .fcpxml"), data=xml or b"", file_name=FCPXML_NAME,
+        first.download_button("FCPXML", data=xml or b"", file_name=FCPXML_NAME, icon=":material/download:",
                               key="download_fcpxml",
                               disabled=not xml, mime="application/xml", on_click="ignore", width="stretch")
-        second.download_button(tr("Tải .zip", "Download .zip"), data=archive_data, key="download_zip",
+        second.download_button(tr("Tải ZIP", "Download ZIP"), data=archive_data, key="download_zip", icon=":material/download:",
                                file_name=archive.name if archive else "capcut.zip", disabled=not archive_data,
                                mime="application/zip", on_click="ignore", width="stretch", type="primary")
         video_tab, image_tab = st.tabs(("Video", tr("Ảnh", "Image")), key="media_type", on_change="rerun")
         if video_tab.open:
             with video_tab:
-                render_monitor(archive, revision, asset_dir, video=True)
+                render_monitor(archive, revision, asset_dir, video=True, run_key=directory.name if directory else "empty")
         if image_tab.open:
             with image_tab:
-                render_monitor(archive, revision, asset_dir, video=False)
+                render_monitor(archive, revision, asset_dir, video=False, run_key=directory.name if directory else "empty")
         if handoff:
             show_ai_handoff(handoff)
         if archive:
@@ -566,7 +607,7 @@ with st.container(key="studio_grid"):
                   icon=":material/play_arrow:", on_click=submit, width="stretch")
         if error := st.session_state.get("input_error"):
             st.error(error)
-        with st.expander(tr("Lượt chạy đã lưu", "Saved runs"), key="saved_runs"):
+        with st.expander(tr("Lượt chạy đã lưu", "Saved runs"), icon=":material/history:", key="saved_runs"):
             if saved_runs:
                 height = 250 if len(saved_runs) > 5 else "content"
                 with st.container(height=height, border=False, gap="xsmall"):

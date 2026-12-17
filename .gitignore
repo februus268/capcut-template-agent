@@ -1,8 +1,10 @@
 /CV_DESCRIPTION.md
+/docs/99-notes/cv-description.md
 # Local Windows launchers and daily state
 *.bat
 /data/last_run.json
 /data/processed_audio.json
+/data/capcut_edit_observations.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -157,6 +159,8 @@ activemq-data/
 
 # Environments
 .env
+/.env.*
+!/.env.example
 .envrc
 .venv
 env/
@@ -229,6 +233,7 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Local CapCut media
+/graphify-out/
 /output/*
 !/output/.gitkeep
 /input/*.mp3

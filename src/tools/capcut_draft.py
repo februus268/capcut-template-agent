@@ -21,6 +21,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from src.schemas.state import MOTION_ARCHETYPES, TemplateArchetype
 from src.tools.capcut_ai import AI_HANDOFF_NAME, CapCutAIHandoff
+from src.tools.draft_quality import validate_generated_draft
 from src.tools.edit_effects import TRANSITION_FILLS, Pose, Transition, transition_pose
 from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, LYRIC_FONT, lyric_entry_frames, lyric_layout
 from src.tools.run_checkpoint import atomic_text
@@ -338,6 +339,7 @@ def export_draft(
             for material in content["materials"][group]:
                 rel = Path(material["path"]).relative_to(stage)
                 material["path"] = (target / rel).as_posix()
+        validate_generated_draft(content, timeline, stage, target)
         content_file.write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8")
         # CapCut versions also use draft_info.json as their timeline filename.
         shutil.copyfile(content_file, stage / "draft_info.json")

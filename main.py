@@ -80,7 +80,10 @@ def _open_delivery_draft(result: AgentState) -> int:
     bundle = result.get("capcut_import_zip")
     run_dir = result.get("run_dir")
     if bundle is None:
-        logger.error("The exact delivered ZIP is unavailable locally. Use Import-CapCut-ZIP.cmd on the Telegram attachment.")
+        logger.error(
+            "The exact delivered ZIP is unavailable locally. "
+            "Use scripts/windows/Import-CapCut-ZIP.cmd on the Telegram attachment."
+        )
         return 1
     try:
         draft = open_delivered_bundle(bundle)
@@ -207,6 +210,9 @@ def main() -> int:
     mode.add_argument("--import-capcut", nargs="?", const=True, type=Path, metavar="ZIP",
                       help="Select or import a Telegram ZIP into CapCut Desktop")
     mode.add_argument("--register-draft", type=Path, metavar="DIR", help="Add a generated draft to CapCut's project list")
+    mode.add_argument("--confirm-capcut-playback", type=Path, metavar="DIR",
+                      help="Record a completed CapCut replacement and playback check (including Free export for Standard)")
+    parser.add_argument("--second-photo", type=Path, help="Second photo used to verify native CapCut AI regeneration")
     parser.add_argument("--draft-root", type=Path, metavar="DIR", help="Write a CapCut Desktop draft into this folder")
     parser.add_argument("--open-capcut", action="store_true", help="Import and open the delivered ZIP in CapCut on Windows")
     args = parser.parse_args()
@@ -260,6 +266,20 @@ def main() -> int:
         state["open_capcut_after_delivery"] = True
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    if args.second_photo and not args.confirm_capcut_playback:
+        parser.error("--second-photo requires --confirm-capcut-playback.")
+    if args.confirm_capcut_playback:
+        if has_manual_args or custom_url or custom_idea or args.archetype or args.draft_root:
+            parser.error("--confirm-capcut-playback records a check for an existing draft.")
+        from src.tools.draft_quality import record_playback
+
+        try:
+            receipt = record_playback(args.confirm_capcut_playback, second_photo=args.second_photo)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.error("Could not record CapCut playback check: %s", exc)
+            return 1
+        logger.info("Saved the creator's CapCut playback confirmation to %s.", receipt)
+        return 0
     if args.learn:
         load_dotenv(ROOT / ".env")
         tz_name = os.getenv("CAPCUT_TIMEZONE", "Asia/Bangkok").strip() or "Asia/Bangkok"

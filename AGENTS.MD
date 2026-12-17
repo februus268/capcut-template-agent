@@ -15,16 +15,16 @@ The LangGraph workflow in `src/graph/workflow.py` uses typed state from `src/sch
 
 ## Entry points and Windows startup
 
-- `run_ui.bat` opens the local Streamlit Studio. Follow `src/skills/studio_ui_ux_skill.md` for UI changes. Reuse the production graph, saved run directories and delivery receipts for progress, retry, preview and draft import.
+- `scripts/windows/run_ui.bat` opens the local Streamlit Studio. Follow `src/skills/studio_ui_ux_skill.md` for UI changes. Reuse the production graph, saved run directories and delivery receipts for progress, retry, preview and draft import.
 
 - `python main.py --audio input/sample.mp3 --theme "Saigon after dark"` starts from beat analysis with supplied inputs.
-- `python main.py --auto` checks 9router and generates an extra bundle on demand. Use `--archetype hook_only` to pick a style while keeping automatic trend discovery. `run_auto.bat` offers the five styles and defaults to automatic selection.
-- `run_auto.bat` includes `--open-capcut`. Preserve the exact planned Telegram upload in the run directory before cleanup, and import it only after delivery is confirmed. Use a normal close request for CapCut, register the draft by ZIP hash, and select the exact project in the Windows library. Publishing remains a creator action. `--resume RUN_DIR --open-capcut` can retry the local handoff with the confirmed delivery receipt.
-- `python main.py --url "https://www.youtube.com/watch?v=VIDEO_ID" --idea "biến thành Iron Man"` runs on demand using the linked clip and creator direction. Either option can be used alone. `run_custom.bat` prompts for both, accepts blank inputs, and pauses after the run.
-- `python main.py --daily` or `run_daily_startup.bat` checks `data/last_run.json`. On a fresh run wait 15 seconds and check 9router with up to three retries 10 seconds apart. Resume an incomplete run on another launch that day. Skip the date after confirmed delivery. Set `CAPCUT_TIMEZONE` to change the default date zone of `Asia/Bangkok`.
+- `python main.py --auto` checks 9router and generates an extra bundle on demand. Use `--archetype hook_only` to pick a style while keeping automatic trend discovery. `scripts/windows/run_auto.bat` offers the five styles and defaults to automatic selection.
+- `scripts/windows/run_auto.bat` includes `--open-capcut`. Preserve the exact planned Telegram upload in the run directory before cleanup, and import it only after delivery is confirmed. Use a normal close request for CapCut, register the draft by ZIP hash, and select the exact project in the Windows library. Publishing remains a creator action. `--resume RUN_DIR --open-capcut` can retry the local handoff with the confirmed delivery receipt.
+- `python main.py --url "https://www.youtube.com/watch?v=VIDEO_ID" --idea "biến thành Iron Man"` runs on demand using the linked clip and creator direction. Either option can be used alone. `scripts/windows/run_custom.bat` prompts for both, accepts blank inputs, and pauses after the run.
+- `python main.py --daily` or `scripts/windows/run_daily_startup.bat` checks `data/last_run.json`. On a fresh run wait 15 seconds and check 9router with up to three retries 10 seconds apart. Resume an incomplete run on another launch that day. Skip the date after confirmed delivery. Set `CAPCUT_TIMEZONE` to change the default date zone of `Asia/Bangkok`.
 - `python main.py --learn` refreshes public CapCut benchmarks on demand. `--daily` attempts a refresh at most once every seven calendar days, retaining usable data after a failed attempt. `src/tools/capcut_learner.py` uses public, anonymous Playwright navigation in `vi-VN`, deduplicates by template ID, and records missing metadata as `null`. The research tool collects metadata only.
 - `python main.py --resume RUN_DIR` continues a saved run. `python main.py --resend-zip PATH` sends an existing ZIP, using its saved delivery state when available.
-- Place a shortcut to `run_daily_startup.bat` in `shell:startup` to run at Windows sign-in. Keep the batch file in the project root. Startup output goes to `data/startup.log`.
+- Place a shortcut to `scripts/windows/run_daily_startup.bat` in `shell:startup` to run at Windows sign-in. Startup output goes to `data/startup.log`.
 
 ## Configuration and coding standards
 
@@ -35,4 +35,5 @@ The LangGraph workflow in `src/graph/workflow.py` uses typed state from `src/sch
 - Use `OPENAI_GEMINI_IMAGE_MODEL` with a Gemini image alias from 9router to try GPT, routed Gemini and Pollinations in order. With no routed alias configured, `GEMINI_API_KEY` and `GEMINI_IMAGE_MODEL` enable direct Gemini instead. Pass the generated Before frame to providers that support reference edits. Apply the same image quality and checkpoint rules for every provider.
 - Run `playwright install chromium` after installing Python requirements. Keep Playwright discovery and yt-dlp requests anonymous.
 - Telegram delivery uses `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and an optional `TELEGRAM_PROXY_URL`. `TELEGRAM_UPLOAD_TIMEOUT` sets the request timeout in seconds and defaults to 300. Keep credentials and local startup files out of Git.
+- Put automated checks in `tests/`, manual examples in `scripts/examples/`, and Windows launchers in `scripts/windows/`. Keep reusable documentation indexed in `docs/README.md`. Keep the CLI and Studio entry points at the project root.
 - Work iteratively. Verify modules as you change them and explain modifications to existing working files.

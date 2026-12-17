@@ -1,4 +1,4 @@
-"""Build and check CapCut assets using sample hooks or a Step 2 blueprint."""
+"""Build and check CapCut assets using sample hooks or a saved blueprint."""
 
 import argparse
 import logging
@@ -37,10 +37,10 @@ def main() -> int:
         "audio_path",
         type=Path,
         nargs="?",
-        default=Path(__file__).resolve().parent / "input" / "sample.mp3",
+        default=Path(__file__).resolve().parents[2] / "input" / "sample.mp3",
         help="MP3 to analyze (default: input/sample.mp3)",
     )
-    parser.add_argument("--blueprint", type=Path, help="Optional blueprint JSON from test_step2.py")
+    parser.add_argument("--blueprint", type=Path, help="Optional JSON saved from scripts.examples.generate_blueprint")
     parser.add_argument("--output-dir", type=Path, help="Directory for the build (default: output/)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")

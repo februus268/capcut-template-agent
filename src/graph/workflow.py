@@ -18,6 +18,7 @@ from src.tools.asset_builder import DEFAULT_OUTPUT_DIR, _prepare_audio, asset_bu
 from src.tools.beat_analyzer import beat_analyzer_node, resize_image_slots
 from src.tools.capcut_ai import choose_capcut_ai_media, single_photo_slots
 from src.tools.capcut_draft import export_draft
+from src.tools.edit_planner import select_edit
 from src.tools.lyrics import align_lyrics
 from src.tools.packager import packager_delivery_node, resume_delivery
 from src.tools.run_checkpoint import load_render_checkpoint, new_run_directory, read_delivery, save_render_checkpoint
@@ -89,6 +90,11 @@ def _checkpoint(state: AgentState) -> AgentState:
     update = save_render_checkpoint(state, DEFAULT_OUTPUT_DIR)
     logger.info("Saved render checkpoint. Resume with --resume \"%s\".", update["run_dir"])
     return update
+
+
+def _review_blueprint(state: AgentState) -> AgentState:
+    reviewed = critic_node(state)
+    return {**reviewed, **select_edit({**state, **reviewed})}
 
 
 def _after_analysis(state: AgentState) -> Literal["input_review", "director"]:
@@ -163,7 +169,7 @@ def build_workflow(on_stage: StageObserver | None = None) -> CompiledStateGraph:
     add("beat_analyzer", _analyze_for_template)
     graph.add_node("input_review", _checkpoint)
     add("director", director_agent_node)
-    add("critic", critic_node)
+    add("critic", _review_blueprint)
     add("checkpoint", _checkpoint)
     add("asset_builder", asset_builder_node)
     add("capcut_draft", _build_draft)

@@ -1,6 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
-pushd "%~dp0" || exit /b 1
+set "CAPCUT_IMPORT_PATH=%~f1"
+pushd "%~dp0..\.." || exit /b 1
 
 if not exist ".venv\Scripts\python.exe" (
     echo The project virtual environment is missing. Follow the setup in README.md.
@@ -9,10 +10,10 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-if "%~1"=="" (
+if not defined CAPCUT_IMPORT_PATH (
     ".venv\Scripts\python.exe" -X utf8 main.py --import-capcut
 ) else (
-    ".venv\Scripts\python.exe" -X utf8 main.py --import-capcut "%~1"
+    ".venv\Scripts\python.exe" -X utf8 main.py --import-capcut "%CAPCUT_IMPORT_PATH%"
 )
 set "IMPORT_EXIT=%ERRORLEVEL%"
 popd
