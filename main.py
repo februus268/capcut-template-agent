@@ -26,6 +26,11 @@ DAILY_SKIP_MESSAGE = "Already generated today's CapCut template bundle. Skipping
 
 
 def _check_9router() -> bool:
+    from src.tools.llm import cloudflare_chat_configured
+
+    if cloudflare_chat_configured():
+        logger.info("Cloudflare Workers AI text route is configured. Provider access will be checked on the first request.")
+        return True
     base_url = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
     if not base_url:
         logger.error("Set OPENAI_BASE_URL in .env and start 9router before running trend mode.")
@@ -210,6 +215,18 @@ def main() -> int:
     mode.add_argument("--import-capcut", nargs="?", const=True, type=Path, metavar="ZIP",
                       help="Select or import a Telegram ZIP into CapCut Desktop")
     mode.add_argument("--register-draft", type=Path, metavar="DIR", help="Add a generated draft to CapCut's project list")
+    mode.add_argument("--prepare-capcut-local", type=Path, metavar="PORTRAIT",
+                      help="Prepare media and a beat-synced plan for a zero-credit Desktop reveal")
+    mode.add_argument("--auto-capcut-local", action="store_true",
+                      help="Find a trend and prepare a zero-credit reveal with an unused library portrait")
+    mode.add_argument("--run-capcut-desktop", type=Path, metavar="RUN_DIR",
+                      help="Apply free Desktop effects to a prepared reveal and sync to CapCut Space")
+    parser.add_argument("--space", help="Exact CapCut Space name for the Desktop runner")
+    parser.add_argument("--portrait-library", type=Path, help="Portrait directory for --auto-capcut-local")
+    parser.add_argument("--hashtag", action="append", default=[], help="Exact reveal hashtag (repeat per tag)")
+    parser.add_argument("--background", type=Path, help="Optional background for --prepare-capcut-local")
+    parser.add_argument("--source-drop", type=float, metavar="SECONDS",
+                        help="Override the detected drop in the original MP3 for --prepare-capcut-local")
     mode.add_argument("--confirm-capcut-playback", type=Path, metavar="DIR",
                       help="Record a completed CapCut replacement and playback check (including Free export for Standard)")
     parser.add_argument("--second-photo", type=Path, help="Second photo used to verify native CapCut AI regeneration")
@@ -220,6 +237,73 @@ def main() -> int:
     if args.audio_path is not None and args.audio is not None:
         parser.error("Specify the MP3 either positionally or with --audio.")
     audio_path = args.audio or args.audio_path
+    if args.run_capcut_desktop:
+        if (audio_path or args.theme or args.url or args.idea or args.archetype or args.background
+                or args.source_drop is not None or args.hashtag or args.portrait_library or args.draft_root
+                or args.open_capcut or args.second_photo):
+            parser.error("--run-capcut-desktop uses the saved plan and --space.")
+        from src.tools.capcut_reveal_runner import run_desktop_reveal
+
+        load_dotenv(ROOT / ".env")
+        try:
+            receipt = run_desktop_reveal(args.run_capcut_desktop, args.space or os.getenv("CAPCUT_SPACE_NAME", ""),
+                                         stage=print)
+        except (OSError, RuntimeError, ValueError, ImportError, KeyError, subprocess.SubprocessError) as exc:
+            print(f"CapCut Desktop stopped: {exc}", file=sys.stderr)
+            return 1
+        print(f"{receipt['status']} · {receipt['project']} · {receipt['space']}")
+        return 0
+    if args.space and not args.auto_capcut_local:
+        parser.error("--space requires --auto-capcut-local or --run-capcut-desktop.")
+    if args.auto_capcut_local:
+        if not (args.theme or "").strip():
+            parser.error("--auto-capcut-local requires --theme.")
+        if audio_path or args.background or args.source_drop is not None or args.idea or args.archetype or (
+            args.draft_root or args.open_capcut or args.second_photo
+        ):
+            parser.error("--auto-capcut-local uses trend audio, a portrait library and its own edit plan.")
+        from src.tools.capcut_local import PORTRAIT_LIBRARY, auto_local_reveal
+
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+        try:
+            directory = auto_local_reveal(
+                args.theme, ROOT / "output", portrait_library=args.portrait_library or PORTRAIT_LIBRARY,
+                url=args.url or "", hashtags=tuple(args.hashtag),
+            )
+            if args.space:
+                from src.tools.capcut_reveal_runner import run_desktop_reveal
+
+                print(f"Desktop import media and edit plan: {directory}")
+                receipt = run_desktop_reveal(directory, args.space, stage=print)
+                print(f"{receipt['status']} · {receipt['project']} · {receipt['space']}")
+                return 0
+        except (OSError, RuntimeError, ValueError, ImportError, KeyError, subprocess.SubprocessError) as exc:
+            logger.error("Could not prepare Desktop reveal: %s", exc)
+            return 1
+        print(f"Desktop import media and edit plan: {directory}")
+        return 0
+    if args.portrait_library:
+        parser.error("--portrait-library requires --auto-capcut-local.")
+    if args.prepare_capcut_local:
+        if not audio_path or not (args.theme or "").strip():
+            parser.error("--prepare-capcut-local requires --audio and --theme.")
+        if args.url or args.idea or args.archetype or args.draft_root or args.open_capcut or args.second_photo:
+            parser.error("--prepare-capcut-local uses local import media and its own edit plan.")
+        from src.tools.capcut_local import prepare_local_reveal
+
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+        try:
+            directory = prepare_local_reveal(
+                args.prepare_capcut_local, audio_path, args.theme, ROOT / "output",
+                background=args.background, source_drop=args.source_drop, hashtags=tuple(args.hashtag),
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.error("Could not prepare Desktop import media: %s", exc)
+            return 1
+        print(f"Desktop import media and edit plan: {directory}")
+        return 0
+    if args.background or args.source_drop is not None or args.hashtag:
+        parser.error("--background, --source-drop and --hashtag require --prepare-capcut-local.")
     has_manual_args = audio_path is not None or args.theme is not None
     custom_url = (args.url or "").strip()
     custom_idea = (args.idea or "").strip()

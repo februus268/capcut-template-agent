@@ -7,7 +7,6 @@ from pathlib import Path
 from random import choice
 from typing import Any
 
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from src.schemas.state import (
@@ -15,11 +14,11 @@ from src.schemas.state import (
     WinningTemplateExample,
 )
 from src.skills import load_skill
-from src.tools.capcut_ai import choose_capcut_ai_media
+from src.tools.capcut_ai import CAPCUT_PROMPT_DIRECTIONS, choose_capcut_ai_media, choose_capcut_ai_model
 from src.tools.capcut_learner import load_benchmark_library
 from src.tools.edit_planner import load_edit_observations
 from src.tools.edit_effects import MOTIONS, TRANSITIONS
-from src.tools.llm import StructuredOutputError, invoke_structured, run_9router_request
+from src.tools.llm import ChatClient, StructuredOutputError, invoke_structured, run_9router_request
 
 logger = logging.getLogger(__name__)
 WINNING_TEMPLATES_PATH = Path(__file__).resolve().parents[2] / "data" / "winning_templates.json"
@@ -199,7 +198,7 @@ def _validate_blueprint(blueprint: TemplateBlueprint, theme: str, indices: list[
 
 
 def _request_blueprint(
-    client: ChatOpenAI, use_batches: bool, system_prompt: str, brief: dict[str, Any],
+    client: ChatClient, use_batches: bool, system_prompt: str, brief: dict[str, Any],
 ) -> TemplateBlueprint:
     def messages(prompt: str, data: dict[str, Any]) -> list[tuple[str, str]]:
         return [("system", prompt), ("human", json.dumps(data, ensure_ascii=False))]
@@ -257,6 +256,9 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
     trend_context = state.get("trend_context", "")
     native_ai = state.get("template_kind") == "capcut_ai"
     ai_media = choose_capcut_ai_media(state) if native_ai else None
+    full_clip_image_effect = ai_media == "image" and len(slots) == 1
+    if native_ai and not full_clip_image_effect and len(slots) != 2:
+        raise ValueError("CapCut AI authoring requires one image-effect slot or a Before/After video plan.")
     has_timed_lyrics = bool(state.get("lyric_cues"))
     custom_idea = state.get("custom_idea", "").strip()
     mood = custom_idea or f"{theme} {visual_style} {track.title if track else ''}"
@@ -292,20 +294,69 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
         load_skill("retention_copywriting.md"),
         load_skill("effect_direction.md"),
     ))
-    if native_ai:
+    ai_model = None
+    if ai_media is not None:
+        ai_model = choose_capcut_ai_model(state, ai_media)
         brief_data["capcut_ai_media"] = ai_media
-        system_prompt += (
-            "\nAuthor a one-photo CapCut AI transformation handoff. The two scenes share "
-            "one replaceable portrait. Scene 1 is the sample input. Scene 2 shows the same person "
-            "transformed at the reveal. Use the AI benchmarks only as reference data. Their count "
-            "of replaceable inputs differs from the number of timeline scenes. Describe an original "
-            "costume and look that could work with any person's replacement photo."
-        )
+        brief_data["capcut_ai_target_model"] = ai_model
+        if full_clip_image_effect:
+            brief_data["capcut_ai_image_effect"] = {
+                "track_title": track.title if track else None,
+                "clip_seconds": round(slots[0].duration, 3),
+                "replaceable_photo_count": 1,
+            }
+            system_prompt += (
+                f"\nAuthor a reusable single-photo CapCut AI image effect for {ai_model}. "
+                f"{CAPCUT_PROMPT_DIRECTIONS[ai_model]} "
+                "This mode overrides the ordinary ai_transformation archetype and the paired-scene edit rules. "
+                "There is exactly one source portrait across the full music excerpt. Apply the native AI image "
+                "effect to that existing clip from its first frame. The photo stands in for any viewer photo. "
+                "Write visual_prompt as a simple, well-lit sample portrait for Image 1. No text in that input. "
+                "Write description in English as the detailed TARGET IMAGE EDIT prompt for CapCut's selected model: "
+                "specify the desired original concept, framing, placement, pose, outfit, materials, background, "
+                "lighting, mood, eye direction, and any intentional lettering, keeping the viewer's identity. "
+                "If the requested composition contains multiple portraits of that same person, explicitly link "
+                "their identity to Image 1. Preserve the outfit if the custom idea requests it; otherwise describe "
+                "the target wardrobe. Do not treat the sample portrait as the desired final composition. "
+                "Leave text_hook_vi empty, use hard_cut and none, and write the CapCut tip for Effects > AI Effects "
+                "with one replaceable source clip and music. Do not request a second image or a Before/After cut."
+            )
+        else:
+            brief_data["capcut_ai_reveal"] = {
+                "track_title": track.title if track else None,
+                "reveal_seconds": round(slots[1].start_time - slots[0].start_time, 3),
+                "after_seconds": round(slots[1].duration, 3),
+            }
+            system_prompt += (
+                f"\nWrite the After prompt for CapCut's {ai_model}. "
+                f"{CAPCUT_PROMPT_DIRECTIONS[ai_model]} "
+                "Author a one-photo CapCut AI transformation handoff. The two scenes share "
+                "one replaceable portrait. Scene 1 is the sample input. Scene 2 shows the transformed "
+                "look at the reveal. Match the transformation to the track's energy, trend and creator idea. "
+                "Write the After visual_prompt in English as a concrete edit to the reference: name one "
+                "visible transformation, its materials and palette, and the lighting and setting that support it. "
+                "Preserve the reference person's recognizable features. Keep their original framing, "
+                "angle and pose as the starting point, with room around the face for a vertical crop. "
+                "Use the creative brief as the target look. The supplied CapCut photo represents the viewer's input. "
+                "For a face-only request, retain the target look's outfit and use the input photo for identity. "
+                "If the creator asks to keep the viewer's outfit, explicitly retain its style and colors. "
+                "For native AI images, explicitly requested lettering inside the design may appear in After; "
+                "the no-lettering rule still applies to the sample portrait. "
+                "Avoid specifying a fixed gender, ethnicity, facial features or other identity details for "
+                "the replacement input. Keep beat times, CapCut instructions and model names out of the "
+                "visual_prompt. Use benchmarks as pacing references. At the After cut, suggest "
+                "prism_reveal for a sharp nocturnal or cyberpunk hit, shutter_reveal for a sharp fashion "
+                "or performance hit, or film_leak for a warm or sustained reveal. Keep Before still. "
+                "For image mode suggest reveal_push or reveal_float on After. For video mode use "
+                "reveal_settle so the timeline move stays subordinate to the generated shot."
+            )
         if ai_media == "video":
             system_prompt += (
-                "\nThe CapCut authoring mode is Image to video. In the After scene description, "
-                "give one concise, physically coherent subject or camera action that can be "
-                "performed in the allocated shot. The visual prompt should describe the transformed frame."
+                "\nFor Image to video, describe the finished look in visual_prompt. In the After "
+                "description, write one short English sentence specifying one motion from the already "
+                "transformed first frame, ending in a steady hold. Choose either one small subject "
+                "gesture with a fixed camera or one controlled camera move with the subject steady. "
+                "Use the After duration to keep the action achievable. Keep the face readable throughout."
             )
     else:
         system_prompt += (
@@ -317,9 +368,9 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
             "\nA separate lyric track supplies all captions. Leave every text_hook_vi empty. "
             "Plan uncluttered shots with room for lyrics near the lower center."
         )
-    logger.info("Requesting a blueprint for %d beat slots from 9router", len(slots))
+    logger.info("Requesting a blueprint for %d beat slots", len(slots))
 
-    def request(client: ChatOpenAI, use_batches: bool) -> TemplateBlueprint:
+    def request(client: ChatClient, use_batches: bool) -> TemplateBlueprint:
         blueprint = _request_blueprint(client, use_batches, system_prompt, brief_data)
         _validate_blueprint(blueprint, theme, [slot.index for slot in slots], forced_archetype)
         return blueprint
@@ -335,4 +386,6 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
     }
     if ai_media is not None:
         update["capcut_ai_media"] = ai_media
+    if ai_model is not None:
+        update["capcut_ai_model"] = ai_model
     return update

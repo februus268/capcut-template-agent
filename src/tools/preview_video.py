@@ -7,11 +7,11 @@ from math import ceil, cos, floor, inf, nextafter, radians, sin
 from pathlib import Path
 
 import numpy as np
-from moviepy import AudioFileClip, VideoClip, VideoFileClip
+from moviepy import VideoClip, VideoFileClip
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFilter
 
-from src.tools.edit_effects import TRANSITION_FILLS, Pose, motion_pose, transition_pose
+from src.tools.edit_effects import REVEAL_GRAPHICS, TRANSITION_FILLS, Pose, motion_pose, reveal_graphic, transition_pose
 from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, lyric_entry_frames, lyric_layout
 from src.tools.timeline import FLASH_SECONDS, Motion, Timeline, slot_pose
 
@@ -60,8 +60,10 @@ def render_preview(
     fps = timeline.fps
     lyric_starts = [cue.start_frame for cue in timeline.lyrics]
     lyric_overlay = lru_cache(maxsize=16)(_lyric_overlay)
-    duration = timeline.source_end_seconds - timeline.source_start_seconds
+    graphics = lru_cache(maxsize=len(REVEAL_GRAPHICS))(reveal_graphic)
     video_duration = nextafter(timeline.slots[-1].end_frame / fps, inf)
+    # Leave room in the Telegram ZIP for the original audio and editable media.
+    max_video_kbps = min(2200, int(24 * 1024**2 * 8 / (1000 * video_duration)))
     background: VideoFileClip | None = None
 
     @lru_cache(maxsize=3)
@@ -88,6 +90,11 @@ def render_preview(
                     with Image.new("RGB", current.size, color) as fill:
                         with Image.blend(current, fill, pose.opacity) as mixed:
                             return np.array(mixed)
+                if slot.transition in REVEAL_GRAPHICS:
+                    with _move_image(graphics(slot.transition, current.size), pose) as overlay:
+                        with overlay.getchannel("A").point(lambda tone: round(tone * pose.opacity)) as mask:
+                            current.paste(overlay, (0, 0), mask)
+                    return np.array(current)
                 with load_image(index - 1, True).convert("RGBA") as previous:
                     with _move_image(previous, pose) as outgoing:
                         with outgoing.getchannel("A").point(lambda tone: round(tone * pose.opacity)) as mask:
@@ -135,15 +142,14 @@ def render_preview(
     with ExitStack() as resources:
         if timeline.background_video:
             background = resources.enter_context(VideoFileClip(str(asset_dir / timeline.background_video), audio=False))
-        audio = resources.enter_context(AudioFileClip(str(asset_dir / timeline.audio)))
         video = resources.enter_context(VideoClip(frame_at, duration=video_duration))
-        video.audio = audio.with_duration(min(duration, audio.duration))
         video.write_videofile(
             str(path), fps=fps, codec="libx264", audio_codec="aac",
+            audio=str(asset_dir / timeline.audio),
             preset="fast", threads=2, logger=None,
-            temp_audiofile=str(path.with_suffix(".audio.m4a")),
             ffmpeg_params=[
-                "-crf", "24", "-maxrate", "2200k", "-bufsize", "4400k",
+                "-crf", "24", "-maxrate", f"{max_video_kbps}k", "-bufsize", f"{max_video_kbps * 2}k",
+                "-b:a", "128k",
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             ],
         )

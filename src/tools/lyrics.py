@@ -5,7 +5,7 @@ import logging
 import re
 from html import unescape
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 from PIL import Image, ImageDraw, ImageFont
@@ -152,11 +152,15 @@ def _youtube_cues(data: bytes) -> list[LyricCue]:
         start, duration = event.get("tStartMs"), event.get("dDurationMs")
         if type(start) is not int or type(duration) is not int or start < 0 or duration <= 0:
             continue
-        parts = (part.get("utf8") for part in event["segs"] if isinstance(part, dict))
-        text = clean_lyric_text("".join(part for part in parts if isinstance(part, str)))
+        parts = [part for part in event["segs"] if isinstance(part, dict) and isinstance(part.get("utf8"), str)]
+        text = clean_lyric_text("".join(part["utf8"] for part in parts))
         if not text or len(text) > 300 or re.fullmatch(r"\[[^\]]*\]", text):
             continue
-        cues.append(LyricCue(start_ms=start, end_ms=start + duration, text=text))
+        first_word = next((part for part in parts if clean_lyric_text(part["utf8"])), {})
+        offset = first_word.get("tOffsetMs", 0)
+        if type(offset) is not int or not 0 <= offset < duration:
+            offset = 0
+        cues.append(LyricCue(start_ms=start + offset, end_ms=start + duration, text=text))
     return sorted(cues, key=lambda cue: cue.start_ms)
 
 
@@ -178,6 +182,9 @@ def youtube_lyric_cues(info: dict) -> list[LyricCue]:
                 if (address.scheme != "https" or (host != "youtube.com" and not host.endswith(".youtube.com"))
                         or address.path != "/api/timedtext"):
                     continue
+                query = parse_qs(address.query, keep_blank_values=True)
+                if "tlang" in query or any(lang.casefold() not in {"vi", "vi-vn"} for lang in query.get("lang", ())):
+                    continue
                 try:
                     with requests.get(url, timeout=(4, 10), stream=True, allow_redirects=False) as response:
                         if response.status_code != 200:
@@ -196,20 +203,41 @@ def youtube_lyric_cues(info: dict) -> list[LyricCue]:
     return []
 
 
+def _ordered_lyrics(cues: list[LyricCue]) -> list[LyricCue]:
+    by_start: dict[int, LyricCue] = {}
+    for cue in cues:
+        text = clean_lyric_text(cue.text)
+        if not text:
+            continue
+        previous = by_start.get(cue.start_ms)
+        if previous is None or (len(text), cue.end_ms) > (len(previous.text), previous.end_ms):
+            by_start[cue.start_ms] = LyricCue(start_ms=cue.start_ms, end_ms=cue.end_ms, text=text)
+
+    cleaned: list[LyricCue] = []
+    for cue in sorted(by_start.values(), key=lambda item: item.start_ms):
+        if cleaned and cue.text == cleaned[-1].text and cue.start_ms < cleaned[-1].end_ms:
+            previous = cleaned[-1]
+            cleaned[-1] = previous.model_copy(update={"end_ms": max(previous.end_ms, cue.end_ms)})
+        else:
+            cleaned.append(cue)
+    return [
+        cue.model_copy(update={"end_ms": min(cue.end_ms, cleaned[index + 1].start_ms)})
+        if index + 1 < len(cleaned) else cue
+        for index, cue in enumerate(cleaned)
+    ]
+
+
 def align_lyrics(
     cues: list[LyricCue], start: float, end: float, fps: int, last_frame: int,
 ) -> list[LyricFrameCue]:
     """Rebase lyrics to the excerpt and keep one editable, non-overlapping layer."""
+
     aligned = []
-    for index, cue in enumerate(cues):
-        text = clean_lyric_text(cue.text)
-        if not text:
-            continue
-        next_start = cues[index + 1].start_ms if index + 1 < len(cues) else cue.end_ms
+    for cue in _ordered_lyrics(cues):
         left = max(0, round((cue.start_ms / 1000 - start) * fps))
-        right = min(last_frame, round((min(cue.end_ms, next_start, end * 1000) / 1000 - start) * fps))
+        right = min(last_frame, round((min(cue.end_ms / 1000, end) - start) * fps))
         if left < right:
-            aligned.append(LyricFrameCue(start_frame=left, end_frame=right, text=text))
+            aligned.append(LyricFrameCue(start_frame=left, end_frame=right, text=cue.text))
     return aligned
 
 

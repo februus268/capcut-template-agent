@@ -22,7 +22,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont
 from src.schemas.state import MOTION_ARCHETYPES, TemplateArchetype
 from src.tools.capcut_ai import AI_HANDOFF_NAME, CapCutAIHandoff
 from src.tools.draft_quality import validate_generated_draft
-from src.tools.edit_effects import TRANSITION_FILLS, Pose, Transition, transition_pose
+from src.tools.edit_effects import REVEAL_GRAPHICS, TRANSITION_FILLS, Pose, Transition, reveal_graphic, transition_pose
 from src.tools.lyrics import LYRIC_CENTER, LYRIC_COLOR, LYRIC_FONT, lyric_entry_frames, lyric_layout
 from src.tools.run_checkpoint import atomic_text
 from src.tools.timeline import Timeline, slot_motion_keyframes
@@ -153,6 +153,9 @@ def export_draft(
         )
     ):
         raise ValueError("CapCut draft requires consecutive, positive-length slots from frame zero.")
+    ai_authoring = timeline.template_kind == "capcut_ai"
+    if ai_authoring and (len(timeline.slots) not in {1, 2} or background_video is not None):
+        raise ValueError("CapCut AI authoring requires one continuous photo or two planned Before/After scenes.")
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     target = root / name
@@ -198,16 +201,23 @@ def export_draft(
             hook_font = _load_overlay_font(hook_style)
             hook_tracking = int(hook_style == "lyric_vibe")
             project.add_track(cc.TrackType.text, "Chữ")
-        has_transitions = any(slot.transition != "hard_cut" for slot in timeline.slots)
+        has_transitions = not ai_authoring and any(slot.transition != "hard_cut" for slot in timeline.slots)
         if has_transitions:
             project.add_track(cc.TrackType.video, "Hiệu ứng chuyển cảnh", relative_index=1)
         fills: dict[Transition, cc.VideoMaterial] = {}
-        for transition, color in TRANSITION_FILLS.items():
-            if any(slot.transition == transition for slot in timeline.slots):
-                fill_path = media / f"{transition}.png"
-                with Image.new("RGB", (timeline.width, timeline.height), color) as fill:
-                    fill.save(fill_path)
-                fills[transition] = cc.VideoMaterial(str(fill_path))
+        if has_transitions:
+            for transition, color in TRANSITION_FILLS.items():
+                if any(slot.transition == transition for slot in timeline.slots):
+                    fill_path = media / f"{transition}.png"
+                    with Image.new("RGB", (timeline.width, timeline.height), color) as fill:
+                        fill.save(fill_path)
+                    fills[transition] = cc.VideoMaterial(str(fill_path))
+            for transition in REVEAL_GRAPHICS:
+                if any(slot.transition == transition for slot in timeline.slots):
+                    graphic_path = media / f"{transition}.png"
+                    with reveal_graphic(transition, (timeline.width, timeline.height)) as graphic:
+                        graphic.save(graphic_path)
+                    fills[transition] = cc.VideoMaterial(str(graphic_path), material_name=transition)
 
         previous = None
         for slot in timeline.slots:
@@ -215,7 +225,7 @@ def export_draft(
                 source = images[slot.index]
                 photo = media / f"slot-{slot.index:02d}{source.suffix.lower()}"
                 shutil.copyfile(source, photo)
-            else:
+            elif not ai_authoring or slot.index == 1:
                 photo = media / f"slot-{slot.index:02d}.jpg"
                 with Image.new("RGB", (timeline.width, timeline.height), "#252a33") as placeholder:
                     ImageDraw.Draw(placeholder).text(
@@ -223,26 +233,33 @@ def export_draft(
                         font=ImageFont.load_default(size=72), fill="white", anchor="mm",
                     )
                     placeholder.save(photo, quality=90)
-
-            if background_video is not None:
-                clip_path = media / background_video.name
-                shutil.copyfile(background_video, clip_path)
-                material = cc.VideoMaterial(str(clip_path), material_name="Video nền · thay clip")
-            else:
-                material = cc.VideoMaterial(str(photo), material_name=f"Slot {slot.index:02d}")
-            if slot.index == 1:
-                with Image.open(photo) as cover:
-                    cover.thumbnail((270, 480))
-                    cover.convert("RGB").save(stage / "draft_cover.jpg", quality=88)
             start = micros(slot.start_frame)
             length = micros(slot.end_frame) - start
             timing = cc.Timerange(start, length)
-            segment = cc.VideoSegment(material, timing)
-            # CapCut interpolates between samples of the shared motion curve.
-            poses = [(micros(slot.start_frame + frame) - start, pose)
-                     for frame, pose in slot_motion_keyframes(slot, timeline.fps)]
-            add_pose_keyframes(segment, poses)
-            project.add_segment(segment, visual_track)
+            # The After artwork is only a reference file for the handoff.
+            # Import one replaceable photo for the entire AI authoring project.
+            if not ai_authoring or slot.index == 1:
+                if background_video is not None:
+                    clip_path = media / background_video.name
+                    shutil.copyfile(background_video, clip_path)
+                    material = cc.VideoMaterial(str(clip_path), material_name="Video nền · thay clip")
+                else:
+                    material_name = "Ảnh nguồn" if ai_authoring else f"Slot {slot.index:02d}"
+                    material = cc.VideoMaterial(str(photo), material_name=material_name)
+                if slot.index == 1:
+                    with Image.open(photo) as cover:
+                        cover.thumbnail((270, 480))
+                        cover.convert("RGB").save(stage / "draft_cover.jpg", quality=88)
+                if ai_authoring:
+                    # Keep the source visible through the whole edit for the Space-to-Mobile handoff.
+                    segment = cc.VideoSegment(material, cc.Timerange(0, micros(timeline.slots[-1].end_frame)))
+                else:
+                    segment = cc.VideoSegment(material, timing)
+                    # CapCut interpolates between samples of the shared motion curve.
+                    poses = [(micros(slot.start_frame + frame) - start, pose)
+                             for frame, pose in slot_motion_keyframes(slot, timeline.fps)]
+                    add_pose_keyframes(segment, poses)
+                project.add_segment(segment, visual_track)
             if slot.text_hook_vi.strip():
                 hook = slot.text_hook_vi.strip()
                 if hook_style in MOTION_ARCHETYPES:
@@ -262,6 +279,8 @@ def export_draft(
                     border=cc.TextBorder(width=12.0, alpha=0.65),
                 )
                 project.add_segment(title, "Chữ")
+            if ai_authoring:
+                continue
             overlay_source = fills.get(slot.transition, previous)
             if slot.transition != "hard_cut" and slot.transition_frames and overlay_source is not None:
                 overlay_length = micros(slot.start_frame + slot.transition_frames) - start
@@ -301,10 +320,6 @@ def export_draft(
                     lyric.add_keyframe(cc.KeyframeProperty.position_y, entry_us, lyric_y)
                 project.add_segment(lyric, "Lời bài hát")
 
-        if timeline.template_kind == "capcut_ai":
-            project.add_track(cc.TrackType.filter, "Bộ lọc")
-            project.add_filter(cc.FilterType.Soft_Grain, cc.Timerange(0, duration),
-                               track_name="Bộ lọc", intensity=25.0)
         project.save()
         content_file = stage / "draft_content.json"
         content = json.loads(content_file.read_text(encoding="utf-8"))
@@ -348,17 +363,23 @@ def export_draft(
         now = time_ns() // 1000
         fallback_name = name.removesuffix("-Free") if name.startswith("CapCut-") else name
         display_name = (" ".join(timeline.theme.split())[:72] or fallback_name) if bundle_hash else fallback_name
+        if ai_authoring and bundle_hash:
+            suffix = " · Ảnh nguồn AI"
+            display_name = display_name[:72 - len(suffix)] + suffix
         metadata.update(draft_id=str(uuid4()).upper(), draft_name=display_name, draft_fold_path=target.as_posix(),
                         draft_root_path=root.as_posix(), draft_cover=(target / "draft_cover.jpg").as_posix(),
                         tm_draft_create=now, tm_draft_modified=now, tm_duration=duration)
         metadata_file.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
         (stage / "timeline.json").write_text(timeline.model_dump_json(indent=2), encoding="utf-8")
         if ai_handoff is not None and images is not None:
-            before, after = timeline.slots
+            before, after = timeline.slots[0], timeline.slots[-1]
+            demo_after_image = (f"media/slot-{after.index:02d}{images[after.index].suffix.lower()}"
+                                if ai_handoff.demo_after_image is not None else None)
             draft_handoff = ai_handoff.model_copy(update={
                 "sample_photo": f"media/slot-{before.index:02d}{images[before.index].suffix.lower()}",
-                "demo_after_image": f"media/slot-{after.index:02d}{images[after.index].suffix.lower()}",
+                "demo_after_image": demo_after_image,
                 "audio": f"media/{music.name}",
+                "native_regeneration_verified": False,
             })
             (stage / AI_HANDOFF_NAME).write_text(draft_handoff.model_dump_json(indent=2) + "\n", encoding="utf-8")
         if bundle_hash:
@@ -388,8 +409,8 @@ def _bundle_timeline(archive: ZipFile) -> Timeline:
 
 
 def _draft_name(key: str, timeline: Timeline) -> str:
-    # A legacy import under the original hash may still contain catalog filters.
-    suffix = "-Free" if timeline.template_kind == "standard" else ""
+    # Legacy imports can still contain catalog filters or two independent AI slots.
+    suffix = "-Free" if timeline.template_kind == "standard" else "-AI-Authoring"
     return f"CapCut-{key}{suffix}"
 
 
@@ -419,7 +440,7 @@ def draft_from_bundle(bundle: Path, root: Path, *, bundle_hash: str | None = Non
         stem = re.sub(r"[^A-Za-z0-9_-]", "-", bundle.stem)
         name = _draft_name(bundle_hash[:16] if bundle_hash else stem, timeline)
         ai_handoff = None
-        if timeline.template_kind == "capcut_ai" and len(timeline.slots) == 2 and AI_HANDOFF_NAME in archive.namelist():
+        if timeline.template_kind == "capcut_ai" and AI_HANDOFF_NAME in archive.namelist():
             with _bundle_entry(archive, AI_HANDOFF_NAME, MIB) as specification:
                 ai_handoff = CapCutAIHandoff.model_validate_json(specification.read())
         return export_draft(timeline, root, name, audio, images, bundle_hash=bundle_hash, ai_handoff=ai_handoff,

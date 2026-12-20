@@ -10,7 +10,7 @@ import requests
 from dotenv import load_dotenv
 
 from src.schemas.state import AgentState
-from src.tools.run_checkpoint import load_render_checkpoint, new_run_directory, read_delivery
+from src.tools.run_checkpoint import delivery_complete, load_render_checkpoint, new_run_directory, read_delivery
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "output"
@@ -25,7 +25,6 @@ class StudioJob:
     stages: dict[str, str] = field(default_factory=dict)
     running: bool = False
     error: str = ""
-    draft_path: Path | None = None
 
 
 def router_available() -> bool:
@@ -83,37 +82,28 @@ class StudioJobs:
         stages = dict.fromkeys(STAGES[:4] if state.get("blueprint") else STAGES[:2], "done")
         if receipt := read_delivery(directory):
             stages["asset_builder"] = "done"
-            if receipt["message_id"] is not None:
+            if delivery_complete(receipt):
                 stages["packager_delivery"] = "done"
         return stages
 
     def start(
         self, request: AgentState | None = None, *, directory: Path | None = None,
         approve_image_count: int | None = None,
-        approve_music: bool = False,
-        lyric_upload: tuple[str, memoryview] | None = None,
     ) -> Path:
         with self._lock:
             if any(job.running for job in self._jobs.values()):
                 raise RuntimeError("Một lượt đang chạy. Chờ lượt đó kết thúc.")
             if directory is None:
                 directory = new_run_directory(OUTPUT)
-            if lyric_upload is not None:
-                suffix, data = lyric_upload
-                if suffix not in {".mp4", ".mov"} or not data:
-                    raise ValueError("Chọn một video nền MP4 hoặc MOV.")
-                source = directory / f"lyric-source{suffix}"
-                source.write_bytes(data)
-                request = {**(request or {}), "lyric_background_source": source}
             previous = self._jobs.get(directory)
             job = StudioJob(directory, request or (previous.request if previous else {}),
                             self._saved_stages(directory), running=True)
             self._jobs[directory] = job
-        Thread(target=self._run, args=(job, approve_image_count, approve_music), daemon=True,
+        Thread(target=self._run, args=(job, approve_image_count), daemon=True,
                name=f"studio-{directory.name}").start()
         return directory
 
-    def _run(self, job: StudioJob, approve_image_count: int | None, approve_music: bool = False) -> None:
+    def _run(self, job: StudioJob, approve_image_count: int | None) -> None:
         def stage(name: str, status: str) -> None:
             with self._lock:
                 job.stages[name] = status
@@ -122,27 +112,15 @@ class StudioJobs:
             from src.graph.workflow import run_workflow
 
             load_dotenv(ROOT / ".env")
-            result = run_workflow(
+            run_workflow(
                 {**job.request, "run_dir": job.directory, "open_capcut_after_delivery": True},
-                on_stage=stage, approve_image_count=approve_image_count, approve_music=approve_music,
+                on_stage=stage, approve_image_count=approve_image_count,
             )
-            if (os.name == "nt" and result.get("template_kind") == "capcut_ai"
-                    and result.get("telegram_message_id") is not None):
-                from src.tools.capcut_draft import open_delivered_bundle
-
-                bundle = result.get("capcut_import_zip")
-                if bundle is None:
-                    raise RuntimeError("Đã gửi Telegram. Tải ZIP từ Telegram để nhập draft CapCut.")
-                try:
-                    draft = open_delivered_bundle(bundle)
-                except Exception as exc:
-                    raise RuntimeError(f"Đã gửi Telegram. Chưa mở được draft CapCut. {exc}") from exc
-                with self._lock:
-                    job.draft_path = draft
         except Exception as exc:
             with self._lock:
                 error = str(exc)
-                for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "POLLINATIONS_API_KEY", "TELEGRAM_BOT_TOKEN"):
+                for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "POLLINATIONS_API_KEY", "CLOUDFLARE_API_TOKEN",
+                             "TELEGRAM_BOT_TOKEN"):
                     if secret := os.getenv(name):
                         error = error.replace(secret, "[ẩn]")
                 job.error = error[:1500] or type(exc).__name__

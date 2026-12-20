@@ -1,11 +1,15 @@
-"""Shared 9router client configuration."""
+"""Structured text routing for Cloudflare Workers AI and 9router."""
 
+import json
 import logging
 import os
+import re
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
+import requests
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 from langchain_core.exceptions import OutputParserException
@@ -14,12 +18,76 @@ from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 DOTENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+DEFAULT_CLOUDFLARE_CHAT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 T = TypeVar("T")
 Model = TypeVar("Model", bound=BaseModel)
 
 
 class StructuredOutputError(ValueError):
     """The provider replied but the result cannot be used by the next node."""
+
+
+class CloudflareChatError(RuntimeError):
+    """A Workers AI failure with a diagnostic safe to display in Studio."""
+
+
+@dataclass(frozen=True)
+class CloudflareChat:
+    account_id: str
+    model: str
+    timeout: int
+    token: str = field(repr=False)
+
+    def invoke_structured(self, schema: type[Model], messages: list[tuple[str, str]]) -> Model:
+        output_instruction = "Return one JSON object matching this schema exactly:\n" + json.dumps(
+            schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"),
+        )
+        roles = {"human": "user", "ai": "assistant"}
+        payload = [{"role": roles.get(role, role), "content": content} for role, content in messages]
+        if payload and payload[0]["role"] == "system":
+            payload[0]["content"] += "\n\n" + output_instruction
+        else:
+            payload.insert(0, {"role": "system", "content": output_instruction})
+        try:
+            with requests.post(
+                f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/ai/run/{self.model}",
+                headers={"Authorization": f"Bearer {self.token}"},
+                json={"messages": payload, "response_format": {"type": "json_object"},
+                      "stream": False, "max_tokens": 4096},
+                timeout=(5, self.timeout), allow_redirects=False,
+            ) as response:
+                if not response.ok:
+                    raise CloudflareChatError(f"HTTP {response.status_code}")
+                body = response.json()
+        except requests.RequestException as exc:
+            raise CloudflareChatError(type(exc).__name__) from None
+        except ValueError:
+            raise StructuredOutputError("Cloudflare Workers AI returned invalid JSON.") from None
+
+        result = body.get("result") if isinstance(body, dict) and body.get("success") is True else None
+        content = result.get("response") if isinstance(result, dict) else None
+        if not isinstance(content, (str, dict)):
+            raise StructuredOutputError(f"Cloudflare Workers AI returned no structured {schema.__name__}.")
+        try:
+            return schema.model_validate_json(content if isinstance(content, str) else json.dumps(content))
+        except ValidationError:
+            raise StructuredOutputError(f"Cloudflare Workers AI returned invalid {schema.__name__}.") from None
+
+
+ChatClient = ChatOpenAI | CloudflareChat
+
+
+def _cloudflare_chat(timeout: int) -> CloudflareChat | None:
+    account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    model = os.getenv("CLOUDFLARE_CHAT_MODEL", DEFAULT_CLOUDFLARE_CHAT_MODEL).strip()
+    if token and re.fullmatch(r"[0-9a-fA-F]{32}", account) and re.fullmatch(r"@(cf|hf)/[\w.-]+/[\w.-]+", model):
+        return CloudflareChat(account, model, timeout, token)
+    return None
+
+
+def cloudflare_chat_configured() -> bool:
+    return _cloudflare_chat(60) is not None
 
 
 def build_9router_client(*, model: str | None = None, timeout: int = 60, max_retries: int = 1) -> ChatOpenAI:
@@ -42,7 +110,9 @@ def build_9router_client(*, model: str | None = None, timeout: int = 60, max_ret
         raise RuntimeError(f"Could not configure 9router ({type(exc).__name__}).") from None
 
 
-def invoke_structured(client: ChatOpenAI, schema: type[Model], messages: list[tuple[str, str]]) -> Model:
+def invoke_structured(client: ChatClient, schema: type[Model], messages: list[tuple[str, str]]) -> Model:
+    if isinstance(client, CloudflareChat):
+        return client.invoke_structured(schema, messages)
     try:
         response = client.with_structured_output(schema, method="function_calling").invoke(messages)
     except (ValidationError, OutputParserException):
@@ -53,7 +123,7 @@ def invoke_structured(client: ChatOpenAI, schema: type[Model], messages: list[tu
 
 
 def run_9router_request(
-    stage: str, request: Callable[[ChatOpenAI, bool], T], *, timeout: int = 60, fallback_timeout: int | None = None,
+    stage: str, request: Callable[[ChatClient, bool], T], *, timeout: int = 60, fallback_timeout: int | None = None,
 ) -> T:
     """Try the configured chat routes in order, with a bounded attempt per route."""
     load_dotenv(DOTENV_PATH)
@@ -61,6 +131,16 @@ def run_9router_request(
     alternates = [model.strip() for model in os.getenv("OPENAI_FALLBACK_MODELS", "").split(",") if model.strip()]
     models = list(dict.fromkeys((primary, *alternates)))
     failures: list[str] = []
+    if cloudflare := _cloudflare_chat(min(timeout, fallback_timeout or timeout, 60)):
+        try:
+            result = request(cloudflare, True)
+        except (CloudflareChatError, StructuredOutputError) as exc:
+            reason = str(exc) if isinstance(exc, CloudflareChatError) else "invalid structured output"
+            failures.append(f"Cloudflare {cloudflare.model}: {reason}")
+            logger.warning("Cloudflare %s via %s failed (%s). Trying 9router.", stage, cloudflare.model, reason)
+        else:
+            logger.info("Cloudflare %s completed using %s.", stage, cloudflare.model)
+            return result
     for index, model in enumerate(models):
         try:
             client = build_9router_client(
@@ -71,7 +151,9 @@ def run_9router_request(
         except APIStatusError as exc:
             reason = f"HTTP {exc.status_code}"
             if exc.status_code in (401, 403):
-                raise RuntimeError(f"9router {stage} rejected the connection ({reason}). Check OPENAI_API_KEY.") from None
+                prefix = f"{' | '.join(failures)}. " if failures else ""
+                raise RuntimeError(f"{prefix}9router {stage} rejected the connection ({reason}). "
+                                   "Check OPENAI_API_KEY.") from None
             if exc.status_code < 500 and exc.status_code not in (400, 404, 408, 409, 422, 429):
                 raise RuntimeError(f"9router {stage} failed on {model} ({reason}).") from None
         except APIConnectionError as exc:
@@ -86,4 +168,5 @@ def run_9router_request(
             return response
         logger.warning("9router %s via %s failed (%s).", stage, model, reason)
         failures.append(f"{model}: {reason}")
-    raise RuntimeError(f"9router {stage} failed ({'; '.join(failures)}). Check the routed providers or OPENAI_FALLBACK_MODELS.")
+    raise RuntimeError(f"Text generation for {stage} failed ({'; '.join(failures)}). Check Cloudflare "
+                       "Workers AI or the models configured in 9router.")

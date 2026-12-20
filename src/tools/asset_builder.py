@@ -32,7 +32,7 @@ from src.schemas.state import (
     MOTION_ARCHETYPES, AgentState, AssetBuildUpdate, BeatSlot, SceneBlueprint, TemplateArchetype, TemplateBlueprint,
 )
 from src.tools.audio_excerpt import fade_excerpt_edges
-from src.tools.capcut_ai import AI_HANDOFF_NAME, choose_capcut_ai_media, write_ai_handoff
+from src.tools.capcut_ai import AI_HANDOFF_NAME, choose_capcut_ai_media, choose_capcut_ai_model, write_ai_handoff
 from src.tools.lyrics import LYRICS_NAME, write_lyrics_srt
 from src.tools.preview_video import render_preview
 from src.tools.timeline import FPS, LYRIC_BACKGROUND_NAME, Timeline, build_timeline
@@ -224,6 +224,30 @@ def _generate_pollinations_background(visual_prompt: str, api_key: str) -> Image
     }
     return _download_background(url, params, api_key=api_key)
 
+def _generate_cloudflare_background(prompt: str, reference: Path | None, *, account_id: str, api_token: str) -> Image.Image:
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", account_id):
+        raise ValueError("Invalid Cloudflare account ID.")
+    fields = {"prompt": (None, prompt), "width": (None, "576"), "height": (None, "1024")}
+    if reference is not None:
+        with reference.open("rb") as source:
+            data = source.read(MAX_IMAGE_BYTES + 1)
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError("The Cloudflare reference image is too large.")
+        fields["input_image_0"] = ("reference", data, "application/octet-stream")
+        fields["prompt"] = (None, "Preserve the subject's identity, pose and framing in image 0. " + prompt)
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-2-klein-4b"
+    with requests.post(url, headers={"Authorization": f"Bearer {api_token}"}, files=fields, timeout=IMAGE_TIMEOUT, allow_redirects=False) as response:
+        response.raise_for_status()
+        result = response.json()
+    if not isinstance(result, dict) or not isinstance(result.get("result"), dict):
+        raise ValueError("Cloudflare returned an invalid image response.")
+    encoded = result["result"].get("image")
+    if not isinstance(encoded, str) or not encoded or len(encoded) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+        raise ValueError("Cloudflare returned an invalid or oversized image.")
+    payload = b64decode(encoded, validate=True)
+    if len(payload) > MAX_IMAGE_BYTES:
+        raise ValueError("The Cloudflare image is too large.")
+    return _fit_background(BytesIO(payload))
 
 def _fetch_background(
     scene: SceneBlueprint, client: OpenAI | None, model: str, pollinations_key: str,
@@ -234,6 +258,13 @@ def _fetch_background(
     prompt = (f"{scene.visual_prompt.strip()}\nVertical 9:16 photograph, without text, logos or watermarks."
               f"\nShared visual direction: {look}")
     providers: dict[str, Callable[[], Image.Image]] = {}
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    api_token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    if account_id and api_token:
+        if reference:
+            providers["Cloudflare reference edit"] = partial(_generate_cloudflare_background, prompt, reference, account_id=account_id, api_token=api_token)
+        providers["Cloudflare"] = partial(_generate_cloudflare_background, prompt, None, account_id=account_id, api_token=api_token)
+
     if client is not None:
         if reference:
             providers["9router reference edit"] = partial(_generate_background, client, model, prompt, reference)
@@ -547,6 +578,9 @@ def _write_guide(
               "dip_to_black": "Dip đen", "whip_left": "Whip trái", "whip_right": "Whip phải",
               "zoom_match": "Zoom Match", "pull_match": "Thu khung nối cảnh",
               "roll_reveal": "Xoay hé lộ", "push_up": "Đẩy khung lên",
+              "prism_reveal": "Vệt sáng xanh tím", "shutter_reveal": "Quét sáng kiểu màn trập",
+              "film_leak": "Ánh phim hổ phách", "reveal_push": "Tiến khung 100–106%",
+              "reveal_float": "Nâng khung nhẹ", "reveal_settle": "Thu khung 103,5–100%",
               "none": "Giữ khung", "slow_zoom": "Zoom nhẹ 100–105%", "punch_in": "Punch-in",
               "drift_left": "Trôi trái", "drift_right": "Trôi phải", "tilt_pulse": "Nghiêng theo nhịp",
               "beat_pump": "Beat-pump 122% → 102% trong 0,25 giây",
@@ -640,6 +674,8 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         clean_dir = asset_dir / "clean_bg"
         clean_dir.mkdir(exist_ok=True)
         clean_paths = [clean_dir / path.with_suffix(".jpg").name for path in image_paths]
+        ai_media = choose_capcut_ai_media(state) if state.get("template_kind") == "capcut_ai" else None
+        full_clip_image_effect = ai_media == "image" and len(slots) == 1
         timeline = build_timeline(slots, blueprint, audio_path.name, state)
         lyric_source = state.get("lyric_background_source")
         if lyric_source is not None:
@@ -661,6 +697,8 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         pollinations_key = os.getenv("POLLINATIONS_API_KEY", "").strip()
         vision_model = os.getenv("OPENAI_VISION_MODEL", "").strip()
         look = state.get("visual_style") or blueprint.theme
+        if full_clip_image_effect:
+            look = "A natural reference portrait with an unobstructed face, even light and true skin colors."
         previous: list[np.ndarray] = []
         # Validate measurable copy fit before paying for image generation.
         if font is not None:
@@ -670,14 +708,18 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
                     raise ValueError(f"Text does not fit in the safe area for slot {scene.slot_index}.")
         with (
             (nullcontext() if lyric_source else _create_image_client() or nullcontext()) as image_client,
-            Image.radial_gradient("L").resize(SLOT_SIZE).point(
-                lambda tone: 36 + 73 * tone // 255
-            ) as vignette,
+            (Image.new("L", SLOT_SIZE) if full_clip_image_effect else
+             Image.radial_gradient("L").resize(SLOT_SIZE).point(lambda tone: 36 + 73 * tone // 255)) as vignette,
         ):
             generated = False
             for index, (path, clean_path, scene) in enumerate(
                 zip(image_paths, clean_paths, blueprint.scenes, strict=True)
             ):
+                if ai_media == "video" and index == 1 and not _valid_slot(path, clean_path):
+                    # The editor needs a still to hold the After timing until a native video is available.
+                    copyfile(image_paths[0], path)
+                    copyfile(clean_paths[0], clean_path)
+                    continue
                 if _valid_slot(path, clean_path):
                     logger.info("Resuming with completed slot %d.", scene.slot_index)
                 else:
@@ -710,7 +752,11 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
                     generated = True
                 with Image.open(clean_path) as finished:
                     previous.append(image_signature(finished))
-        if lyric_source is None:
+        if ai_media == "video":
+            logger.info("Prepared one AI reference photo and reserved the After scene for CapCut Video.")
+        elif ai_media == "image" and len(slots) == 1:
+            logger.info("Prepared one source photo for CapCut's native AI image effect.")
+        elif lyric_source is None:
             logger.info("Rendered %d AI backgrounds.", len(slots))
         manifest_path = asset_dir / "timeline.json"
         manifest = timeline.model_dump_json(indent=2) + "\n"
@@ -738,22 +784,44 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
                 guide.write(
                     "\n## Lời bài hát\n\n"
                     "Draft CapCut có lớp chữ Lời bài hát. Có thể nhập lại `lyrics.srt` từ đầu timeline "
-                    "để dùng đúng mốc của đoạn nhạc đã cắt.\n"
+                    "để dùng đúng mốc của track nhạc trong gói.\n"
                 )
-        if state.get("template_kind") == "capcut_ai":
-            handoff = write_ai_handoff(asset_dir / AI_HANDOFF_NAME, timeline, blueprint, choose_capcut_ai_media(state))
+        if ai_media:
+            handoff = write_ai_handoff(asset_dir / AI_HANDOFF_NAME, timeline, blueprint, ai_media,
+                                       model=choose_capcut_ai_model(state, ai_media))
             mode = "Image to video" if handoff.media_kind == "video" else "AI image"
             models = " / ".join(handoff.suggested_models)
+            video_note = ""
+            if settings := handoff.video_settings:
+                video_note = (
+                    f"- Cấu hình đề xuất: **{settings.model} · {settings.duration_seconds}s · "
+                    f"{settings.resolution} · {handoff.aspect_ratio}**.\n"
+                )
             guide = guide_path.read_text(encoding="utf-8")
-            guide_path.write_text(
-                "# Gói soạn Mẫu AI CapCut\n\n"
-                f"- Chế độ: **{mode}** · 9:16. Model gợi ý: **{models}** nếu có trên tài khoản.\n"
+            authoring_note = (
+                "- Mẫu hoàn chỉnh dùng một ảnh nguồn xuyên suốt đoạn nhạc. Preview chỉ hiển thị ảnh đầu vào Image 1.\n"
+                if handoff.full_clip_image_effect else
                 f"- After: khung {handoff.after_start_frame}–{handoff.after_end_frame} "
                 f"(mốc cuối không tính), kéo dài {handoff.after_duration:.2f} giây.\n"
-                f"- Dùng `{AI_HANDOFF_NAME}` để lấy prompt và đường dẫn ảnh tham chiếu. "
-                "Nếu tạo video, chọn thời lượng đủ cho cảnh After, cắt đúng mốc và giữ nhạc của draft.\n"
-                "- Cảnh After hiện là minh họa. Trong luồng tác giả có hỗ trợ, liên kết một slot ảnh "
-                "với đầu vào AI rồi thử ảnh thứ hai. Chỉ đạt khi CapCut tự tạo lại After từ ảnh mới.\n\n" + guide,
+                "- Kế hoạch Before/After, chuyển cảnh và chuyển động tại điểm rơi nằm trong `timeline.json`. "
+                "Preview dùng ảnh nguồn để minh họa vị trí After.\n"
+            )
+            drop_note = (
+                f"- Điểm rơi nhạc: **{timeline.main_drop_frame / timeline.fps:.2f}s** tính từ đầu draft.\n"
+                if timeline.main_drop_frame is not None else ""
+            )
+            guide_path.write_text(
+                "# Gói soạn Mẫu AI CapCut\n\n"
+                f"- Chế độ: **{mode}** · 9:16. Prompt viết cho **{handoff.suggested_models[0]}**. "
+                f"Model tham khảo: {models}.\n" + video_note +
+                f"- Nhập ZIP như Mẫu thường. Draft có một ảnh nguồn (`{handoff.sample_photo}`) và một track nhạc, "
+                f"cùng dài **{timeline.slots[-1].end_frame / timeline.fps:.2f}s**. Đưa draft lên CapCut Space.\n" +
+                drop_note + authoring_note +
+                "- Mở draft trên CapCut Mobile. Chọn ảnh nguồn trong luồng Hiệu ứng AI hỗ trợ nhập prompt. "
+                f"Dán prompt từ Telegram hoặc `{AI_HANDOFF_NAME}`, chọn model tương thích và chỉ Generate khi hiện 0 credit.\n"
+                "- Với video, căn kết quả theo mốc After. Nếu clip AI ngắn hơn cảnh After, giữ khung hình cuối "
+                "đến hết nhạc. Khi hoàn tất, creator tự đăng bằng luồng Mẫu AI "
+                "nếu tùy chọn đó khả dụng trên tài khoản.\n\n" + guide,
                 encoding="utf-8",
             )
     except Exception as exc:

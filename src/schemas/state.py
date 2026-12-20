@@ -170,6 +170,7 @@ class DirectorUpdate(TypedDict):
     copy_archetype: NotRequired[CopyArchetype]
     directed_effects: NotRequired[bool]
     capcut_ai_media: NotRequired[CapCutAIMedia]
+    capcut_ai_model: NotRequired[str]
 
 
 class AssetBuildUpdate(TypedDict):
@@ -216,10 +217,9 @@ class AgentState(TypedDict):
     edit_selection: NotRequired[EditSelection]
     template_kind: NotRequired[Literal["standard", "capcut_ai"]]
     capcut_ai_media: NotRequired[CapCutAIMedia]
+    capcut_ai_model: NotRequired[str]
     review_image_count: NotRequired[bool]
-    review_music: NotRequired[bool]
-    approved_music: NotRequired[bool]
-    approved_image_count: NotRequired[Annotated[int, Field(strict=True, ge=2)]]
+    approved_image_count: NotRequired[Annotated[int, Field(strict=True, ge=1)]]
     lyric_cues: NotRequired[list[LyricCue]]
     lyric_background_source: NotRequired[Path]
     auto_lyrics: NotRequired[bool]

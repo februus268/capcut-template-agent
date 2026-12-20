@@ -2,9 +2,11 @@
 
 import re
 from dataclasses import dataclass
-from math import sin, tau
+from math import exp, sin, tau
 from typing import Literal, get_args
 from unicodedata import combining, normalize
+
+from PIL import Image
 
 Transition = Literal[
     "hard_cut", "dissolve", "flash", "dip_to_black", "whip_left", "whip_right",
@@ -13,6 +15,7 @@ Transition = Literal[
     "slide_left", "slide_right", "drop_away", "lift_away", "sweep_northwest", "sweep_northeast",
     "sweep_southwest", "sweep_southeast", "roll_left", "roll_right", "zoom_through", "recede",
     "gentle_fade", "dip_to_navy", "dip_to_rose", "cream_wash", "cool_wash", "spring_exit",
+    "prism_reveal", "shutter_reveal", "film_leak",
 ]
 Motion = Literal[
     "none", "slow_zoom", "punch_in", "beat_pump", "drift_left", "drift_right",
@@ -22,6 +25,7 @@ Motion = Literal[
     "glide_up", "hero_dolly", "micro_pull", "orbit_left", "orbit_right", "portrait_float",
     "detail_scan_left", "detail_scan_right", "handheld_sway", "bass_bounce", "step_zoom",
     "kick_left", "kick_right", "shutter_jolt",
+    "reveal_push", "reveal_float", "reveal_settle",
 ]
 TRANSITIONS = get_args(Transition)
 MOTIONS = get_args(Motion)
@@ -34,6 +38,11 @@ TRANSITION_FILLS: dict[Transition, tuple[int, int, int]] = {
     "amber_wash": (255, 170, 90),
     "dip_to_navy": (15, 24, 43), "dip_to_rose": (54, 26, 39),
     "cream_wash": (255, 234, 200), "cool_wash": (183, 219, 255),
+}
+REVEAL_GRAPHICS: dict[Transition, tuple[tuple[int, int, int], tuple[int, int, int], float]] = {
+    "prism_reveal": ((78, 126, 255), (236, 224, 255), 0.16),
+    "shutter_reveal": ((135, 156, 200), (255, 248, 235), 0.085),
+    "film_leak": ((255, 102, 50), (255, 220, 154), 0.33),
 }
 LIGHT_TRANSITIONS = frozenset({"flash", "amber_wash", "cream_wash", "cool_wash"})
 ACCENT_TRANSITIONS = frozenset({
@@ -79,6 +88,9 @@ class Pose:
 
 
 GLIDES: dict[Motion, tuple[Pose, Pose]] = {
+    "reveal_push": (Pose(), Pose(1.06)),
+    "reveal_float": (Pose(1.03, y=-0.012), Pose(1.06, y=0.024)),
+    "reveal_settle": (Pose(1.035), Pose()),
     "diagonal_rise_left": (Pose(1.17, 0.07, y=-0.08), Pose(1.17, -0.07, y=0.08)),
     "diagonal_rise_right": (Pose(1.17, -0.07, y=-0.08), Pose(1.17, 0.07, y=0.08)),
     "diagonal_fall_left": (Pose(1.17, 0.07, y=0.08), Pose(1.17, -0.07, y=-0.08)),
@@ -146,6 +158,23 @@ def theme_edits(*descriptions: str) -> tuple[tuple[Edit, ...], tuple[Edit, ...]]
     return None
 
 
+def reveal_graphic(transition: Transition, size: tuple[int, int]) -> Image.Image:
+    """Draw an angled light band with a transparent falloff and no subject pixels."""
+    edge, core, spread = REVEAL_GRAPHICS[transition]
+    width, height = 135, 240
+    pixels = []
+    for y in range(height):
+        for x in range(width):
+            distance = abs(x / width - 0.46 + 0.29 * (y / height - 0.5))
+            halo = exp(-0.5 * (distance / spread) ** 2)
+            highlight = exp(-0.5 * (distance / (spread * 0.33)) ** 2)
+            color = tuple(round(a + (b - a) * highlight) for a, b in zip(edge, core, strict=True))
+            pixels.append((*color, round(255 * halo * (0.36 + 0.54 * highlight))))
+    with Image.new("RGBA", (width, height)) as graphic:
+        graphic.putdata(pixels)
+        return graphic.resize(size, Image.Resampling.BICUBIC)
+
+
 def beat_accent_pose(variation: int, frame: int) -> Pose:
     """Alternate zoom, kick, lift, and roll on a photo without adding cuts."""
     decay = max(0.0, 1 - frame / BEAT_ACCENT_FRAMES)**2
@@ -206,6 +235,13 @@ def motion_pose(motion: Motion, elapsed: float, duration: float) -> Pose:
 def transition_pose(transition: Transition, frame: int, frames: int) -> Pose:
     progress = min(1.0, frame / max(1, frames - 1))
     fade = 1.0 - progress
+    if transition in REVEAL_GRAPHICS:
+        travel = 1.0 - (1.0 - progress) ** 2
+        if transition == "film_leak":
+            return Pose(1.12, x=0.36 * travel, opacity=0.72 * fade)
+        if transition == "shutter_reveal":
+            return Pose(1.02, x=0.98 * travel, opacity=fade**1.4)
+        return Pose(1.10, x=-0.84 * travel, opacity=fade**0.85)
     if transition in EXIT_POSES:
         travel = progress**2
         if transition == "spring_exit":

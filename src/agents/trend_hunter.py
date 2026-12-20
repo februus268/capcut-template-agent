@@ -5,8 +5,10 @@ import logging
 import re
 import shutil
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import chain
 from math import log1p
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -76,8 +78,9 @@ YOUTUBE_SHORT_CLIP_TOPICS = (
     "nhạc chuông tiktok đang hot remix 30s",
 )
 MIN_TREND_SECONDS = MIN_SOURCE_SECONDS
-MAX_TREND_SECONDS = MAX_SOURCE_SECONDS
-MAX_NAMED_LYRIC_SECONDS = 300
+MAX_TREND_SECONDS = 240
+PREFERRED_STANDARD_SECONDS = (15, 30)
+MAX_STANDARD_TREND_SECONDS = 45
 YTDLP_OPTIONS = {
     "quiet": True,
     "noprogress": True,
@@ -306,12 +309,14 @@ def _validate_custom_url(url: str) -> None:
 
 def _search_tracks(
     topic: str, limit: int, seen: set[str], ffmpeg: str, archetype: str = "", *, song_name: str = "",
+    max_duration: int = MAX_TREND_SECONDS,
 ) -> list[TrendTrack]:
     """Read full metadata for plausible results before ranking clean clips."""
     options = {**SINGLE_VIDEO_OPTIONS, "playlist_items": f"1:{limit}",
                "extract_flat": "in_playlist", "skip_download": True, "ffmpeg_location": ffmpeg}
     ranked: list[tuple[float, TrendTrack]] = []
-    max_duration = MAX_NAMED_LYRIC_SECONDS if song_name else MAX_TREND_SECONDS
+    if song_name:
+        max_duration = MAX_SOURCE_SECONDS
     requested = _keyword_text(song_name)
     now = datetime.now(UTC)
     with YoutubeDL(options) as youtube:
@@ -379,16 +384,13 @@ def _automatic_download_filter(info: dict[str, Any], *, incomplete: bool = False
     return _music_rejection(info)
 
 
-def _download_audio(
-    url: str, ffmpeg: str, *, short_trend: bool = False, named_lyrics: bool = False,
-) -> tuple[Path, dict[str, Any]]:
+def _download_audio(url: str, ffmpeg: str, *, short_trend: bool = False) -> tuple[Path, dict[str, Any]]:
     TREND_AUDIO_PATH.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=TREND_AUDIO_PATH.parent, prefix=".trend-download-") as temp:
         staging = Path(temp)
-        max_duration = MAX_NAMED_LYRIC_SECONDS if named_lyrics else MAX_TREND_SECONDS
-        match_filter = _automatic_download_filter if short_trend else _short_video_filter
-        if named_lyrics:
-            match_filter = match_filter_func(f"!is_live & duration >= {MIN_TREND_SECONDS} & duration <= {max_duration}")
+        max_duration = MAX_TREND_SECONDS if short_trend else MAX_SOURCE_SECONDS
+        match_filter = (_automatic_download_filter if short_trend else
+                        match_filter_func(f"!is_live & duration >= {MIN_TREND_SECONDS} & duration <= {max_duration}"))
         options = {
             **SINGLE_VIDEO_OPTIONS,
             "format": "bestaudio/best",
@@ -406,22 +408,20 @@ def _download_audio(
                 raise RuntimeError("No video file was downloaded. Use a published video with audio.")
 
         output = staging / TREND_AUDIO_PATH.name
-        # TikTok's audio-only format can contain more of the song than the video.
         duration = info.get("duration")
         if not isinstance(duration, (int, float)) or not MIN_TREND_SECONDS <= duration <= max_duration:
             raise ValueError(f"The video must be between {MIN_TREND_SECONDS} and {max_duration} seconds.")
-        decodable = duration if duration <= MAX_TREND_SECONDS else MAX_TREND_SECONDS - 0.05
         subprocess.run(
             [ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(source),
-             "-map", "0:a:0", "-t", str(decodable), "-c:a", "libmp3lame", "-q:a", "2", str(output)],
+             "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2", str(output)],
             check=True,
             capture_output=True,
             timeout=90,
         )
         if not output.is_file() or not output.stat().st_size:
             raise RuntimeError("FFmpeg produced no MP3 audio.")
-        if not MIN_TREND_SECONDS <= soundfile.info(output).duration <= MAX_TREND_SECONDS:
-            raise ValueError("The decoded MP3 must be between 12 and 240 seconds.")
+        if not MIN_SOURCE_SECONDS <= soundfile.info(output).duration <= MAX_SOURCE_SECONDS:
+            raise ValueError(f"The complete recording must be between {MIN_SOURCE_SECONDS} and {MAX_SOURCE_SECONDS} seconds.")
         return output.replace(TREND_AUDIO_PATH), info
 
 
@@ -512,8 +512,11 @@ def hunt_tiktok_vietnam_trends() -> list[str]:
 
 def _find_youtube_trend(
     used: set[str], ffmpeg: str, songs: list[str], archetype: str = "", *,
-    song_name: str = "", require_lyrics: bool = False,
+    song_name: str = "", require_lyrics: bool = False, prefer_short: bool = False,
 ) -> DiscoveredTrend:
+    prefer_short = prefer_short and not song_name
+    max_duration = MAX_STANDARD_TREND_SECONDS if prefer_short else MAX_TREND_SECONDS
+    preferred_min, preferred_max = PREFERRED_STANDARD_SECONDS
     lyric = archetype == "lyric_vibe"
     preferred = LYRIC_TOPICS if lyric else UPBEAT_TOPICS
     chart_query = "nhạc CapCut Việt Nam lyric chill" if lyric else "nhạc trend CapCut Việt Nam remix speed up"
@@ -521,10 +524,14 @@ def _find_youtube_trend(
         (f'"{song}" {chart_query}', f"{CREATIVE_CENTER} / YouTube", YOUTUBE_RESULTS_PER_TOPIC)
         for song in songs
     ]
+    short_searches = [(topic, YOUTUBE_FALLBACK, YOUTUBE_SHORT_CLIP_RESULTS_PER_TOPIC)
+                      for topic in YOUTUBE_SHORT_CLIP_TOPICS]
+    if prefer_short:
+        searches.extend(short_searches)
     searches.extend((topic, YOUTUBE_FALLBACK, YOUTUBE_RESULTS_PER_TOPIC) for topic in preferred)
     searches.append((YOUTUBE_BASE_TOPIC, YOUTUBE_FALLBACK, YOUTUBE_RESULTS_PER_TOPIC))
-    searches.extend((topic, YOUTUBE_FALLBACK, YOUTUBE_SHORT_CLIP_RESULTS_PER_TOPIC)
-                    for topic in YOUTUBE_SHORT_CLIP_TOPICS)
+    if not prefer_short:
+        searches.extend(short_searches)
     searches.extend((topic, YOUTUBE_FALLBACK, YOUTUBE_RESULTS_PER_TOPIC)
                     for topic in YOUTUBE_SEARCH_TOPICS)
 
@@ -533,60 +540,85 @@ def _find_youtube_trend(
                     for suffix in ("official MV", "lyrics")]
     seen = set() if song_name else set(used)
     fingerprints = {} if song_name else _audio_history()
-    for topic, source, limit in searches:
-        try:
-            candidates = _search_tracks(topic, limit, seen, ffmpeg, archetype, song_name=song_name)
-        except DownloadError as exc:
-            logger.warning("YouTube search failed for %r (%s).", topic, type(exc).__name__)
-            continue
-        logger.info("%s found %d clean, eligible unused clips for %r.", source, len(candidates), topic)
-        for track in candidates:
-            url = _video_url(track.video_id)
+    deferred: list[tuple[TrendTrack, str, str, bool]] = []
+
+    def primary_candidates() -> Iterator[tuple[TrendTrack, str, str, bool]]:
+        for topic, source, limit in searches:
             try:
-                audio_path, info = _download_audio(url, ffmpeg, short_trend=not song_name, named_lyrics=bool(song_name))
-                if info.get("id") != track.video_id:
-                    logger.warning("YouTube returned a different video for %s.", track.video_id)
-                    continue
-                if has_disruptive_audio_gaps(audio_path):
-                    logger.info("Skipped %s because its music excerpt has sustained gaps.", track.video_id)
-                    continue
-                fingerprint = fingerprint_excerpt(audio_path)
-                captions = youtube_lyric_cues(info) if require_lyrics else []
-                if require_lyrics and not captions:
-                    logger.info("Skipped %s because Vietnamese timed captions were unavailable.", track.video_id)
-                    continue
-            except (*MEDIA_ERRORS, ValueError) as exc:
-                logger.warning("Could not extract or inspect audio for %s (%s)", track.video_id, type(exc).__name__)
+                candidates = _search_tracks(topic, limit, seen, ffmpeg, archetype,
+                                            song_name=song_name, max_duration=max_duration)
+            except DownloadError as exc:
+                logger.warning("YouTube search failed for %r (%s).", topic, type(exc).__name__)
                 continue
-            if any(excerpts_match(fingerprint, known) for known in fingerprints.values()):
-                logger.info("Skipped %s because its audio matches a delivered excerpt.", track.video_id)
+            logger.info("%s found %d clean, eligible unused clips for %r.", source, len(candidates), topic)
+            for track in candidates:
+                if prefer_short and not preferred_min <= (track.duration or 0) <= preferred_max:
+                    deferred.append((track, topic, source, False))
+                else:
+                    yield track, topic, source, prefer_short
+
+    for track, topic, source, preferred_only in chain(primary_candidates(), deferred):
+        url = _video_url(track.video_id)
+        try:
+            audio_path, info = _download_audio(url, ffmpeg, short_trend=not song_name)
+            if info.get("id") != track.video_id:
+                logger.warning("YouTube returned a different video for %s.", track.video_id)
                 continue
-            return DiscoveredTrend(source, url, track, audio_path, info, topic=topic,
-                                   fingerprint=tuple(fingerprint), lyric_cues=tuple(captions))
+            if prefer_short:
+                duration = soundfile.info(audio_path).duration
+                if duration > max_duration:
+                    logger.info("Skipped %s because the full audio lasts %.2f seconds.", track.video_id, duration)
+                    continue
+                if preferred_only and not preferred_min <= duration <= preferred_max:
+                    deferred.append((track, topic, source, False))
+                    continue
+            if has_disruptive_audio_gaps(audio_path):
+                logger.info("Skipped %s because its recording has sustained gaps.", track.video_id)
+                continue
+            fingerprint = fingerprint_excerpt(audio_path)
+            captions = youtube_lyric_cues(info) if require_lyrics else []
+            if require_lyrics and not captions:
+                logger.info("Skipped %s because Vietnamese timed captions were unavailable.", track.video_id)
+                continue
+        except (*MEDIA_ERRORS, ValueError) as exc:
+            logger.warning("Could not extract or inspect audio for %s (%s).", track.video_id, type(exc).__name__)
+            continue
+        if any(excerpts_match(fingerprint, known) for known in fingerprints.values()):
+            logger.info("Skipped %s because its audio matches a delivered excerpt.", track.video_id)
+            continue
+        if prefer_short and not preferred_min <= duration <= preferred_max:
+            logger.info("No usable %d–%d second source. Selected a full %.2f second recording.",
+                        preferred_min, preferred_max, duration)
+        return DiscoveredTrend(source, url, track, audio_path, info, topic=topic,
+                               fingerprint=tuple(fingerprint), lyric_cues=tuple(captions))
     if require_lyrics:
         subject = f" cho «{song_name}»" if song_name else ""
         raise RuntimeError(f"Chưa tìm được video có lời tiếng Việt kèm mốc thời gian{subject}. "
                            "Thử dán link của một bản có phụ đề hoặc kèm tệp LRC/SRT của đúng bản nhạc.")
     raise RuntimeError(
-        "No downloadable unused YouTube clip passed the music continuity, content, and 12–240 second filters."
+        f"No downloadable unused YouTube clip passed the music continuity, content, and {MIN_TREND_SECONDS}–{max_duration} second filters."
         " Supply a public video with --url to choose the source directly."
     )
 
 
 def _find_trend(
     ffmpeg: str, archetype: str = "", *, song_name: str = "", require_lyrics: bool = False,
+    excluded_video_ids: frozenset[str] = frozenset(), prefer_short: bool = False,
 ) -> DiscoveredTrend:
-    used = _processed_ids()
+    used = _processed_ids() | excluded_video_ids
     songs = [] if song_name else hunt_tiktok_vietnam_trends()
     if not songs and not song_name:
         logger.info("No public Creative Center song titles available. Searching YouTube with Vietnamese music keywords.")
-    trend = _find_youtube_trend(used, ffmpeg, songs, archetype, song_name=song_name, require_lyrics=require_lyrics)
+    trend = _find_youtube_trend(used, ffmpeg, songs, archetype, song_name=song_name, require_lyrics=require_lyrics,
+                                prefer_short=prefer_short)
     logger.info("Trend source: %s. Selected %s with %d views.", trend.source, trend.track.video_id,
                 trend.track.view_count)
     return trend
 
 
-def trend_hunter_node(state: AgentState) -> TrendHunterUpdate:
+def trend_hunter_node(
+    state: AgentState, *, excluded_video_ids: frozenset[str] = frozenset(),
+) -> TrendHunterUpdate:
     """Use the requested video or discover an unused trend before generating the brief."""
     url = state.get("custom_url", "").strip()
     custom_idea = state.get("custom_idea", "").strip()
@@ -597,7 +629,7 @@ def trend_hunter_node(state: AgentState) -> TrendHunterUpdate:
     ffmpeg = shutil.which("ffmpeg") or get_ffmpeg_exe()
     if url:
         try:
-            audio_path, info = _download_audio(url, ffmpeg, named_lyrics=require_lyrics)
+            audio_path, info = _download_audio(url, ffmpeg)
         except MEDIA_ERRORS as exc:
             raise RuntimeError(
                 f"Could not download or extract audio from the supplied video ({type(exc).__name__}). "
@@ -611,7 +643,9 @@ def trend_hunter_node(state: AgentState) -> TrendHunterUpdate:
                                lyric_cues=tuple(captions))
     else:
         trend = _find_trend(ffmpeg, state.get("forced_archetype", "").strip(),
-                            song_name=state.get("lyric_song", "").strip(), require_lyrics=require_lyrics)
+                            song_name=state.get("lyric_song", "").strip(), require_lyrics=require_lyrics,
+                            prefer_short=state.get("template_kind", "standard") == "standard",
+                            excluded_video_ids=excluded_video_ids)
 
     if state.get("lyric_background_source"):
         brief = TrendCreative(theme=custom_idea[:160] or trend.track.title[:160], visual_style="Video nền giữ cảnh liên tục",

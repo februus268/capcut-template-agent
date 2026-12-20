@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from src.schemas.state import AgentState, EditProfile, EditSelection
 from src.tools.capcut_learner import TemplateBenchmark, load_benchmark_library
 from src.tools.edit_effects import ACCENT_MOTIONS, ACCENT_TRANSITIONS, LIGHT_TRANSITIONS, normalized_style
-from src.tools.timeline import Timeline, build_timeline
+from src.tools.timeline import Timeline, build_timeline, gentle_standard_edit
 
 logger = logging.getLogger(__name__)
 OBSERVATIONS = Path(__file__).resolve().parents[2] / "data" / "capcut_edit_observations.json"
@@ -88,6 +88,8 @@ def select_edit(state: AgentState) -> AgentState:
             or state.get("lyric_background_source") or len(state["slots"]) < 3):
         return {}
     blueprint, slots = state["blueprint"], state["slots"]
+    if gentle_standard_edit(state, blueprint):
+        return {}
     baseline = build_timeline(slots, blueprint, "audio.wav", state)
     energetic = blueprint.archetype != "lyric_vibe" and (
         blueprint.archetype in {"ai_video_motion", "ai_transformation"}

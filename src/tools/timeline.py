@@ -11,7 +11,7 @@ from src.schemas.state import MOTION_ARCHETYPES, AgentState, BeatSlot, EditSelec
 from src.tools.beat_analyzer import RAPID_SLOT_SECONDS
 from src.tools.edit_effects import (
     ACCENT_MOTIONS, ACCENT_TRANSITIONS, BEAT_ACCENT_FRAMES, FLASH_SECONDS,
-    LIGHT_TRANSITIONS, MOTIONS, QUICK_MOTIONS, TRANSITIONS,
+    LIGHT_TRANSITIONS, MOTIONS, QUICK_MOTIONS, REVEAL_GRAPHICS, TRANSITIONS,
     Edit, Motion, Pose, Transition, beat_accent_pose, motion_pose, normalized_style, theme_edits,
 )
 from src.tools.lyrics import LyricFrameCue, align_lyrics, clean_lyric_text
@@ -29,6 +29,7 @@ TRANSITION_FRAMES: dict[Transition, int] = {
     "roll_left": 7, "roll_right": 7, "zoom_through": 5, "recede": 8,
     "gentle_fade": 10, "dip_to_navy": 8, "dip_to_rose": 9,
     "cream_wash": 6, "cool_wash": 6, "spring_exit": 8,
+    "prism_reveal": 6, "shutter_reveal": 5, "film_leak": 9,
 }
 
 
@@ -160,19 +161,74 @@ def slot_motion_keyframes(slot: TimelineSlot, fps: int) -> list[tuple[int, Pose]
     return [(frame, slot_pose(slot, frame, fps)) for frame in sorted(frames)]
 
 
+_REMIX_STYLE = re.compile(r"\b(?:remix|dance|vu dao|dieu nhay|speed[ -]up|edm|vinahouse|giat giat)\b")
+_GENTLE_STYLE = re.compile(r"\b(?:lang man|romantic|ballad|nhe nhang|chill|lofi|tam trang|dam cuoi|acoustic)\b")
+_GENTLE_TRANSITIONS = {"hard_cut", "dissolve", "soft_zoom_blend", "gentle_fade", "dip_to_rose", "dip_to_black"}
+_GENTLE_MOTIONS = {
+    "none", "slow_zoom", "soft_breathe", "portrait_float", "micro_pull", "arc_left", "arc_right",
+    "glide_down", "drift_left", "drift_right", "pull_back",
+}
+
+
+def _edit_style_context(state: AgentState, blueprint: TemplateBlueprint) -> tuple[str, str]:
+    track = state.get("trend_track")
+    direct = normalized_style(" ".join((state.get("custom_idea", ""), track.title if track else ""))).strip()
+    return direct, normalized_style(blueprint.theme)
+
+
+def gentle_standard_edit(state: AgentState, blueprint: TemplateBlueprint) -> bool:
+    if state.get("template_kind") == "capcut_ai":
+        return False
+    direct, theme = _edit_style_context(state, blueprint)
+    if _GENTLE_STYLE.search(direct):
+        return True
+    if _REMIX_STYLE.search(direct or theme):
+        return False
+    visual_style = normalized_style(state.get("visual_style", ""))
+    return bool(_GENTLE_STYLE.search(theme) or _GENTLE_STYLE.search(visual_style)
+                or blueprint.archetype == "lyric_vibe" or state.get("lyric_cues"))
+
+
 def _remix_beats(state: AgentState, blueprint: TemplateBlueprint, origin: float) -> list[int]:
     if (state.get("template_kind") == "capcut_ai" or not state.get("directed_effects")
             or (state.get("bpm") or 0) < 125):
         return []
-    track = state.get("trend_track")
-    cues = normalized_style(" ".join((blueprint.theme, state.get("custom_idea", ""), track.title if track else "")))
-    if state.get("copy_archetype") != "upbeat" and not re.search(
-        r"\b(?:remix|dance|vu dao|dieu nhay|speed up|edm|giat giat)\b", cues,
-    ):
+    direct, theme = _edit_style_context(state, blueprint)
+    if state.get("copy_archetype") != "upbeat" and not _REMIX_STYLE.search(direct or theme):
         return []
     beats = [*state.get("beat_grid_timestamps", []), *state.get("strong_beat_timestamps", []),
              *state.get("beat_drop_timestamps", [])]
     return sorted({round((point - origin) * FPS) for point in beats})
+
+
+def _ai_reveal_edit(
+    state: AgentState, transition_code: str, motion_code: str, accent: str, cues: str,
+) -> tuple[Transition, Motion, int]:
+    bpm = state.get("bpm") or 0.0
+    style = normalized_style(cues)
+    driving = state.get("copy_archetype") == "upbeat" or bpm >= 124 or bool(re.search(
+        r"\b(?:remix|edm|speed up|giat giat|vinahouse|dance)\b", style,
+    ))
+    cool = bool(re.search(r"\b(?:cyberpunk|neon|cobalt|chrome|night|dem|racing|sieu xe)\b", style))
+    sharp = driving or (accent in {"main_drop", "energy_rise"} and (bpm >= 95 or cool))
+    if sharp:
+        transition: Transition = "prism_reveal" if cool else "shutter_reveal"
+        if transition_code in {"prism_reveal", "shutter_reveal"}:
+            transition = cast(Transition, transition_code)
+    else:
+        transition = "film_leak"
+        if cool and transition_code == "prism_reveal":
+            transition = "prism_reveal"
+    motion: Motion = "reveal_push" if sharp else "reveal_float"
+    if state.get("capcut_ai_media") == "video":
+        motion = "reveal_settle"
+    elif motion_code in {"reveal_push", "reveal_float"}:
+        motion = cast(Motion, motion_code)
+    frames = TRANSITION_FRAMES[transition]
+    if bpm > 0:
+        beats = 0.4 if driving else 0.5
+        frames = max(4, min(12, round(beats * 60 * FPS / bpm)))
+    return transition, motion, frames
 
 
 def build_timeline(
@@ -186,12 +242,18 @@ def build_timeline(
     main_drop = state.get("main_drop_timestamp")
     main_drop_frame = round((main_drop - origin) * FPS) if main_drop is not None else None
     directed = state.get("directed_effects", False)
+    ai_reveal = directed and state.get("template_kind") == "capcut_ai"
     lyric_video = bool(state.get("lyric_background_source"))
+    gentle = gentle_standard_edit(state, blueprint)
     selection = state.get("edit_selection")
+    if gentle and selection and selection.profile == "beat_accents":
+        selection = None
     profile = selection.profile if selection else "director"
-    remix_beats = [] if lyric_video or profile == "clean_holds" else _remix_beats(state, blueprint, origin)
-    energetic = (bool(remix_beats) or blueprint.archetype in MOTION_ARCHETYPES or blueprint.archetype == "pure_beat_sync"
-                 or (blueprint.archetype == "hook_only" and state.get("copy_archetype") == "upbeat"))
+    remix_beats = [] if gentle or lyric_video or profile == "clean_holds" else _remix_beats(state, blueprint, origin)
+    energetic = not gentle and (
+        bool(remix_beats) or blueprint.archetype in MOTION_ARCHETYPES or blueprint.archetype == "pure_beat_sync"
+        or (blueprint.archetype == "hook_only" and state.get("copy_archetype") == "upbeat")
+    )
     track = state.get("trend_track")
     palette = theme_edits(state.get("custom_idea", ""), blueprint.theme, track.title if track else "") if directed else None
     last_pulse = -FPS
@@ -209,10 +271,15 @@ def build_timeline(
             accent = "strong_beat"
         transition: Transition = "hard_cut"
         motion: Motion = "none"
-        if directed:
-            if i == 1 and state.get("template_kind") == "capcut_ai":
-                transition, motion = "roll_reveal", "punch_in"
-            elif 0 < i < len(slots) - 1:
+        reveal_frames = None
+        if ai_reveal and i == 1:
+            cues = " ".join((state.get("custom_idea", ""), blueprint.theme, track.title if track else "",
+                             scene.visual_prompt))
+            transition, motion, reveal_frames = _ai_reveal_edit(
+                state, scene.capcut_transition.strip().casefold(), scene.capcut_effect.strip().casefold(), accent, cues,
+            )
+        elif directed:
+            if 0 < i < len(slots) - 1:
                 post_drop = main_drop_frame is not None and start >= main_drop_frame
                 theme_default = None
                 if palette:
@@ -267,7 +334,12 @@ def build_timeline(
             alternate_flash = rapid_index % 2 == 1
             if accent in {"main_drop", "energy_rise"} or alternate_flash:
                 transition = "flash"
-        frames = TRANSITION_FRAMES[transition]
+        if gentle:
+            if transition not in _GENTLE_TRANSITIONS:
+                transition = "dissolve" if i and slot.duration >= 1.0 else "hard_cut"
+            if motion not in _GENTLE_MOTIONS:
+                motion = "soft_breathe" if slot.duration >= 1.0 else "none"
+        frames = TRANSITION_FRAMES[transition] if reveal_frames is None else reveal_frames
         if lyric_video:
             transition, motion, frames = "dip_to_black", "none", round(0.85 * FPS)
         elif directed:

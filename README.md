@@ -14,25 +14,26 @@
 [![MoviePy](https://img.shields.io/badge/MoviePy-video%20rendering-783D93?style=flat-square)](https://github.com/Zulko/moviepy)
 [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-147EAA?style=flat-square&logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
 
-Start with a sound. Finish with an **editable CapCut draft**. Februus finds the cuts, builds the timeline, and packages the result. You choose the excerpt, set the photo count, and make the final call in CapCut.
+Start with a sound. Finish with an **editable CapCut draft**. Februus chooses the music, keeps the full recording, and builds the timeline. You set the photo count and make the final call in CapCut.
 
 ## 🎬 Key features
 
-- **Find the cut.** Discover Vietnamese tracks from public trends or bring your own link or MP3. Audition a continuous excerpt with cuts lined up to the beat.
+- **Build around the sound.** Automatic standard templates prefer 15–30-second recordings, with a 12–45-second fallback. You can also bring a link or MP3. Photo changes follow the beat across the full recording.
 - **Try three edits before the first render.** For multi-slot standard templates, Februus scores different treatments on the same cuts and renders the winner.
 - **Replace media in CapCut.** The draft keeps media, music, text, and transitions on editable tracks. Preview the whole edit or inspect individual scenes in Studio.
-- **Pick up where you left off.** Checkpoints save approved music, completed renders, and Telegram delivery receipts.
+- **Pick up where you left off.** Checkpoints save the selected recording, completed renders, and Telegram delivery receipts.
 
 ### Template modes
 
 | Studio option | What you get |
 | --- | --- |
 | **Standard template → Trend-based** | Beat-matched cuts with replaceable photos and editable motion. |
-| **Standard template → Lyrics** | Editable lyrics from the selected recording or an uploaded LRC/SRT. |
-| **Standard template → Lyrics · one background video** | One replaceable 9:16 clip, with music, lyrics and the opening fade on separate tracks. |
-| **AI template** | A one-photo Before/After draft and a CapCut handoff with the prompt, model suggestions and reveal timing. The sample After is illustrative. |
+| **Standard template → Lyrics** | Editable lyrics from the recording or an uploaded LRC/SRT. Choose one replaceable photo for the full song or several photos. Music and lyrics use separate tracks. |
+| **AI template → AI image / AI video** | Delivers a ZIP with one source portrait and a separate music track. Telegram also delivers the model-specific prompt for finishing in CapCut Mobile. |
 
 ## 🛠️ Setup
+
+Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` to use Workers AI for text and images. Text uses the configured `CLOUDFLARE_CHAT_MODEL` and falls back to 9router if the request or JSON validation fails. Set the model to an empty value to use 9router for text.
 
 Use Python 3.11+ and put Deno or Node.js on `PATH` for YouTube extraction. [yt-dlp runtime setup](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
 
@@ -83,7 +84,7 @@ python main.py --import-capcut "C:\path\to\bundle.zip"
 
 You can also use **Import ZIP into CapCut** in Studio or [the Windows ZIP importer](scripts/windows/Import-CapCut-ZIP.cmd). Close CapCut before importing, then find the draft under **Projects**. To open the draft automatically after Telegram delivery, run `python main.py --auto --open-capcut`.
 
-Before publishing, test a replacement clip. For AI templates, configure the native AI action in CapCut and try a second photo to verify that it regenerates the After scene at the same beat. [CapCut publishing eligibility](https://www.capcut.com/help/fail-to-post-or-export-templates)
+For an AI template, import the Telegram ZIP the same way, upload the draft to CapCut Space and open it in CapCut Mobile. Paste the delivered prompt into the compatible AI authoring tool. Generate only if CapCut shows zero credits. The creator publishes from CapCut. [Mobile AI workflow and troubleshooting](docs/04-operations/capcut-ai-authoring.md)
 
 ## 🧩 System architecture
 

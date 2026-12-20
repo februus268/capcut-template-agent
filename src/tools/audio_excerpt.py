@@ -1,4 +1,4 @@
-"""Select and evaluate continuous audio excerpts for CapCut templates."""
+"""Screen recordings and retain stable fingerprints for trend deduplication."""
 
 from pathlib import Path
 
@@ -7,8 +7,8 @@ import soundfile as sf
 from numpy.typing import NDArray
 
 MIN_SOURCE_SECONDS = 12
-MAX_SOURCE_SECONDS = 240
-EXCERPT_SECONDS = 24
+MAX_SOURCE_SECONDS = 300
+FINGERPRINT_WINDOW_SECONDS = 24
 FINGERPRINT_RATE = 8
 
 
@@ -28,49 +28,33 @@ def quiet_sections(samples: NDArray[np.floating], sample_rate: int) -> list[tupl
             if (right - left) * block >= minimum]
 
 
-def select_excerpt(
-    samples: NDArray[np.floating], sample_rate: int, *, prefer_continuous: bool = True,
-) -> tuple[int, int]:
-    """Choose the highest-energy continuous window when a clean window exists.
-
-    Shorter sources keep their full duration. If no 24-second run avoids
-    sustained gaps, fall back to the strongest window.
-    """
-    length = EXCERPT_SECONDS * sample_rate
-    if samples.shape[0] <= length:
-        return 0, samples.shape[0]
-    power = np.square(samples, dtype=np.float32)
-    if power.ndim == 2:
-        power = power.mean(axis=1)
+def _fingerprint_bounds(samples: NDArray[np.floating], sample_rate: int) -> tuple[int, int]:
+    length = FINGERPRINT_WINDOW_SECONDS * sample_rate
+    if len(samples) <= length:
+        return 0, len(samples)
+    power = np.square(samples, dtype=np.float32).mean(axis=1)
     accumulated = np.empty(power.size + 1, dtype=np.float64)
     accumulated[0] = 0
     np.cumsum(power, dtype=np.float64, out=accumulated[1:])
-    del power
-    energies = accumulated[length:] - accumulated[:-length]
-    gaps = quiet_sections(samples, sample_rate) if prefer_continuous else []
-    spans = zip([0, *(end for _, end in gaps)], [*(start for start, _ in gaps), len(samples)], strict=True)
-    candidates = [int(start + np.argmax(energies[start:end - length + 1]))
-                  for start, end in spans if end - start >= length]
-    best = max(candidates, key=energies.__getitem__) if candidates else int(np.argmax(energies))
-    return best, best + length
+    first = int(np.argmax(accumulated[length:] - accumulated[:-length]))
+    return first, first + length
 
 
 def has_disruptive_audio_gaps(path: Path) -> bool:
-    """Screen automatically discovered tracks for audible stop-start edits."""
+    """Screen the whole recording for stop-start edits, allowing silence at its edges."""
     samples, rate = sf.read(path, dtype="float32", always_2d=True)
-    first, last = select_excerpt(samples, rate)
-    excerpt = samples[first:last]
-    if not np.any(np.abs(excerpt) > 1e-4):
+    if not np.any(np.abs(samples) > 1e-4):
         return True
-    # Ignore quiet boundaries. The editor handles those with edge fades.
-    gaps = [(left, right) for left, right in quiet_sections(excerpt, rate)
-            if left > rate * 0.05 and right < len(excerpt) - rate * 0.05]
-    return len(gaps) >= 2 or any(right - left >= rate * 0.75 for left, right in gaps)
+    gaps = [(left, right) for left, right in quiet_sections(samples, rate)
+            if left > rate * 0.05 and right < len(samples) - rate * 0.05]
+    return any(right - left >= rate * 0.75 for left, right in gaps) or any(
+        next_left - left < 12 * rate for (left, _), (next_left, _) in zip(gaps, gaps[1:])
+    )
 
 
 def fade_excerpt_edges(samples: NDArray[np.float32], sample_rate: int) -> None:
     """Smooth an excerpt in place without stretching or changing its sample count."""
-    for seconds, tail in ((0.08, False), (0.45, True)):
+    for seconds, tail in ((0.08, False), (0.20, True)):
         count = min(round(seconds * sample_rate), len(samples) // 8)
         if count < 2:
             continue
@@ -86,7 +70,7 @@ def fingerprint_excerpt(path: Path) -> list[int]:
     """Encode changes in spectral bands, independent of absolute volume."""
     samples, rate = sf.read(path, dtype="float32", always_2d=True)
     # Retain the window policy used by already-recorded fingerprints.
-    first, last = select_excerpt(samples, rate, prefer_continuous=False)
+    first, last = _fingerprint_bounds(samples, rate)
     size = round(rate / 4)
     channel = samples[first:last, np.mean(samples[first:last] ** 2, axis=0).argmax()]
     if len(channel) < size:

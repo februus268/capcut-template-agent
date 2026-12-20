@@ -9,6 +9,16 @@ from time import monotonic, sleep
 from PIL import Image, ImageGrab
 
 
+class _FlashWindowInfo(ct.Structure):
+    _fields_ = (
+        ("cbSize", wt.UINT),
+        ("hwnd", wt.HWND),
+        ("dwFlags", wt.DWORD),
+        ("uCount", wt.UINT),
+        ("dwTimeout", wt.DWORD),
+    )
+
+
 def find_project_cover(screen: Image.Image, cover: Image.Image) -> tuple[int, int] | None:
     """Find a unique match for the middle of the cover, across Windows UI scales."""
     import cv2
@@ -64,11 +74,14 @@ class CapCutDesktop:
             "GetClassNameW": (ct.c_int, wt.HWND, wt.LPWSTR, ct.c_int),
             "GetWindowThreadProcessId": (wt.DWORD, wt.HWND, ct.POINTER(wt.DWORD)),
             "GetWindowRect": (wt.BOOL, wt.HWND, ct.POINTER(wt.RECT)),
+            "GetDpiForWindow": (wt.UINT, wt.HWND),
+            "SetWindowPos": (wt.BOOL, wt.HWND, wt.HWND, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.UINT),
             "IsWindowVisible": (wt.BOOL, wt.HWND),
             "IsWindowEnabled": (wt.BOOL, wt.HWND),
             "IsIconic": (wt.BOOL, wt.HWND),
             "ShowWindow": (wt.BOOL, wt.HWND, ct.c_int),
             "SetForegroundWindow": (wt.BOOL, wt.HWND),
+            "FlashWindowEx": (wt.BOOL, ct.POINTER(_FlashWindowInfo)),
             "WindowFromPoint": (wt.HWND, wt.POINT),
             "PostMessageW": (wt.BOOL, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM),
             "SetCursorPos": (wt.BOOL, ct.c_int, ct.c_int),
@@ -84,21 +97,24 @@ class CapCutDesktop:
         self.kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
         self.kernel32.CloseHandle.argtypes = (wt.HANDLE,)
 
-    def _is_capcut(self, hwnd: int) -> bool:
+    def _process_path(self, hwnd: int) -> Path | None:
         pid = wt.DWORD()
         self.user32.GetWindowThreadProcessId(hwnd, ct.byref(pid))
         handle = self.kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
-            return False
+            return None
         try:
             image = ct.create_unicode_buffer(1024)
             size = wt.DWORD(len(image))
             if not self.kernel32.QueryFullProcessImageNameW(handle, 0, image, ct.byref(size)):
-                return False
-            exe = Path(image.value)
-            return exe.name.casefold() == "capcut.exe" and exe.is_relative_to(self.installation)
+                return None
+            return Path(image.value)
         finally:
             self.kernel32.CloseHandle(handle)
+
+    def _is_capcut(self, hwnd: int) -> bool:
+        exe = self._process_path(hwnd)
+        return exe is not None and exe.name.casefold() == "capcut.exe" and exe.is_relative_to(self.installation)
 
     def _title(self, hwnd: int) -> str:
         title = ct.create_unicode_buffer(256)
@@ -197,6 +213,13 @@ class CapCutDesktop:
         if self.user32.GetForegroundWindow() != hwnd:
             self.user32.SetForegroundWindow(hwnd)
         return self.user32.GetForegroundWindow() == hwnd
+
+    def _flash_taskbar(self, hwnd: int, *, stop: bool = False) -> None:
+        if self._is_capcut(hwnd):
+            # Flash the taskbar button until CapCut receives focus or the caller cancels.
+            flags = 0 if stop else 0x02 | 0x0C
+            notice = _FlashWindowInfo(ct.sizeof(_FlashWindowInfo), hwnd, flags, 0, 0)
+            self.user32.FlashWindowEx(ct.byref(notice))
 
     def _select_named_card(self, hwnd: int, title: str) -> bool:
         import uiautomation as uia

@@ -38,19 +38,13 @@ def _needs_image_review(state: AgentState) -> bool:
                 and state.get("template_kind") != "capcut_ai")
 
 
-def _needs_music_review(state: AgentState) -> bool:
-    return bool(state.get("review_music") and not state.get("approved_music"))
-
-
 def _start_node(state: AgentState) -> Literal[
     "trend_hunter", "beat_analyzer", "asset_builder", "capcut_draft", "director", "input_review"
 ]:
-    if state.get("run_dir") and state.get("slots") and _after_analysis(state) == "input_review":
-        return "input_review"
     if state.get("asset_dir") and state.get("run_dir") and state.get("blueprint"):
         return _render_node(state)
-    if state.get("run_dir") and state.get("slots") and (state.get("review_image_count") or state.get("review_music")):
-        return "director"
+    if state.get("asset_dir") and state.get("run_dir") and state.get("slots"):
+        return "input_review" if _needs_image_review(state) else "director"
     audio = state.get("audio_path")
     theme = state.get("theme", "").strip()
     if bool(audio) != bool(theme):
@@ -97,8 +91,8 @@ def _review_blueprint(state: AgentState) -> AgentState:
     return {**reviewed, **select_edit({**state, **reviewed})}
 
 
-def _after_analysis(state: AgentState) -> Literal["input_review", "director"]:
-    return "input_review" if _needs_music_review(state) or _needs_image_review(state) else "director"
+def _after_analysis(state: AgentState) -> Literal["__end__", "director"]:
+    return END if _needs_image_review(state) else "director"
 
 
 def _analyze_for_template(state: AgentState) -> AgentState:
@@ -120,9 +114,9 @@ def _analyze_for_template(state: AgentState) -> AgentState:
         drop = analysis.get("main_drop_timestamp")
         media = choose_capcut_ai_media(state)
         slots = single_photo_slots(analysis["slots"], drop, beats=analysis.get("strong_beat_timestamps"), media_kind=media)
-        analysis.update(slots=slots, cut_timestamps=[slots[1].start_time],
+        analysis.update(slots=slots, cut_timestamps=[slot.start_time for slot in slots[1:]],
                         forced_archetype="ai_transformation", capcut_ai_media=media)
-        if drop != slots[1].start_time:
+        if media == "video" and drop != slots[1].start_time:
             analysis["main_drop_timestamp"] = None
     return analysis
 
@@ -176,8 +170,8 @@ def build_workflow(on_stage: StageObserver | None = None) -> CompiledStateGraph:
     add("packager_delivery", _deliver)
     graph.add_conditional_edges(START, _start_node)
     graph.add_edge("trend_hunter", "beat_analyzer")
-    graph.add_conditional_edges("beat_analyzer", _after_analysis)
-    graph.add_edge("input_review", END)
+    graph.add_edge("beat_analyzer", "input_review")
+    graph.add_conditional_edges("input_review", _after_analysis)
     graph.add_edge("director", "critic")
     graph.add_edge("critic", "checkpoint")
     graph.add_conditional_edges("checkpoint", _render_node)
@@ -189,28 +183,22 @@ def build_workflow(on_stage: StageObserver | None = None) -> CompiledStateGraph:
 
 def run_workflow(
     state: AgentState, *, on_stage: StageObserver | None = None, approve_image_count: int | None = None,
-    approve_music: bool = False,
 ) -> AgentState:
     """Serialize trend-hunter runs that share the working MP3 and history."""
     workflow = build_workflow(on_stage)
 
     def invoke(current: AgentState) -> AgentState:
         directory = current.get("run_dir")
-        if approve_music or approve_image_count is not None:
+        if approve_image_count is not None:
             if directory is None:
                 raise ValueError("Không tìm thấy lượt chờ duyệt.")
             # Read under the run lock so an approval cannot overwrite a completed review.
             reviewed = load_render_checkpoint(directory)
             if reviewed.get("blueprint"):
                 raise ValueError("Lượt này đã qua bước duyệt.")
-            if approve_music:
-                if not _needs_music_review(reviewed) or not reviewed.get("slots"):
-                    raise ValueError("Lượt này không chờ duyệt nhạc.")
-                reviewed["approved_music"] = True
-            if approve_image_count is not None:
-                if not _needs_image_review(reviewed):
-                    raise ValueError("Lượt này không chờ duyệt số ảnh.")
-                reviewed.update(resize_image_slots(reviewed, approve_image_count), approved_image_count=approve_image_count)
+            if not _needs_image_review(reviewed):
+                raise ValueError("Lượt này không chờ duyệt số ảnh.")
+            reviewed.update(resize_image_slots(reviewed, approve_image_count), approved_image_count=approve_image_count)
             current = {**reviewed, "open_capcut_after_delivery": current.get("open_capcut_after_delivery", False)}
             current.update(save_render_checkpoint(current, DEFAULT_OUTPUT_DIR))
         if directory and (record := read_delivery(directory)) is not None:

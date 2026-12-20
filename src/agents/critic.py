@@ -111,6 +111,12 @@ def critic_node(state: AgentState) -> DirectorUpdate:
         load_skill("analog_film_photography.md"),
         load_skill("retention_copywriting.md"),
     ))
+    ai_model = state.get("capcut_ai_model")
+    if ai_model and state.get("template_kind") == "capcut_ai":
+        system_prompt += (
+            "\nIf correcting a CapCut AI visual prompt, preserve the selected model's shot direction, "
+            "the viewer's identity and wardrobe rules, and any explicitly requested design lettering in the After image."
+        )
     brief = json.dumps({
         "theme": blueprint.theme,
         "archetype": blueprint.archetype if "archetype" in blueprint.model_fields_set else None,
@@ -119,6 +125,7 @@ def critic_node(state: AgentState) -> DirectorUpdate:
         "visual_style": state.get("visual_style"),
         "bpm": state.get("bpm"),
         "copy_archetype": state.get("copy_archetype"),
+        "capcut_ai_target_model": ai_model,
         "hook_candidates_vi": blueprint.hook_candidates_vi,
         "slots": [slot.model_dump() for slot in slots or []],
         "scenes": [

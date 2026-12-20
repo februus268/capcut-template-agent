@@ -6,6 +6,7 @@ import os
 import re
 from filecmp import cmp
 from datetime import UTC, datetime
+from io import BytesIO
 from math import isfinite
 from pathlib import Path
 from shutil import copyfile
@@ -18,9 +19,9 @@ from filelock import FileLock
 from PIL import Image
 
 from src.schemas.state import AgentState, DeliveryUpdate
-from src.tools.run_checkpoint import DeliveryRecord, read_delivery, save_delivery
+from src.tools.run_checkpoint import DeliveryRecord, delivery_complete, read_delivery, save_delivery
 from src.tools.fcpxml import FCPXML_NAME
-from src.tools.capcut_ai import AI_HANDOFF_NAME
+from src.tools.capcut_ai import AI_HANDOFF_NAME, CapCutAIHandoff
 from src.tools.lyrics import LYRICS_NAME
 from src.tools.timeline import LYRIC_BACKGROUND_NAME
 
@@ -66,7 +67,7 @@ def _summary(state: AgentState, slot_count: int) -> str:
     blueprint = state.get("blueprint")
     theme = blueprint.theme if blueprint else state.get("theme", "")
     native_ai = state.get("template_kind") == "capcut_ai"
-    lines = ["Gói soạn Mẫu AI CapCut · Chờ gắn tác vụ AI" if native_ai else "CapCut template ready"]
+    lines = ["Mẫu AI CapCut · Nhập ZIP → Space → dán prompt trên Mobile" if native_ai else "CapCut template ready"]
     if blueprint is not None:
         if blueprint.seo_titles:
             lines.extend(("", "Tiêu đề CapCut gợi ý", *blueprint.seo_titles))
@@ -76,7 +77,8 @@ def _summary(state: AgentState, slot_count: int) -> str:
 
     media_label = f"{slot_count} {'slot' if slot_count == 1 else 'slots'}"
     if native_ai:
-        media_label = "1 ảnh đầu vào · 2 cảnh"
+        media_label = ("1 ảnh nguồn · prompt Hiệu ứng AI · nhạc riêng" if slot_count == 1
+                       else "1 ảnh nguồn trong draft · kế hoạch Before/After")
     elif state.get("lyric_background_source"):
         media_label = "1 video nền thay được · lời tách lớp"
     details = [media_label]
@@ -99,6 +101,19 @@ def _summary(state: AgentState, slot_count: int) -> str:
             if fitted:
                 caption += prefix + fitted
     return caption
+
+
+def _ai_delivery_text(caption: str, handoff: CapCutAIHandoff) -> tuple[str, str | None]:
+    mode = "Video từ 1 ảnh" if handoff.media_kind == "video" else "Hiệu ứng ảnh từ 1 ảnh"
+    notes = f"{mode} · Model gợi ý {handoff.suggested_models[0]} · 9:16"
+    if handoff.media_kind == "video":
+        notes += f"\nMốc After {handoff.after_start_frame / handoff.fps:.2f}s từ đầu draft"
+    prompt = f"{notes}\n\n{handoff.prompt}"
+    text = f"{caption}\n\n{prompt}"
+    if len(text.encode("utf-16-le")) <= 2 * TELEGRAM_CAPTION_LIMIT:
+        return text, None
+    tail = "\n\nPrompt đầy đủ trong tin trả lời ZIP và capcut_ai_handoff.json."
+    return _fit_caption_text(caption, TELEGRAM_CAPTION_LIMIT - len(tail)) + tail, prompt
 
 
 def _create_compact_archive(full: Path, files: list[Path], asset_dir: Path) -> Path:
@@ -149,14 +164,29 @@ def _request_error_details(error: requests.RequestException) -> str:
 
 
 def _send_document(archive_path: Path, caption: str) -> int:
+    if archive_path.stat().st_size > TELEGRAM_DOCUMENT_LIMIT:
+        raise ValueError("The ZIP exceeds Telegram's 50 MB document upload limit.")
+    with archive_path.open("rb") as document:
+        return _telegram_request("sendDocument", {"caption": caption},
+                                 files={"document": (archive_path.name, document, "application/zip")})
+
+
+def _send_ai_prompt(prompt: str, document_message_id: int) -> int:
+    reply = {"reply_parameters": json.dumps({"message_id": document_message_id})}
+    if len(prompt.encode("utf-16-le")) <= 2 * 4096:
+        return _telegram_request("sendMessage", {**reply, "text": prompt})
+    with BytesIO(prompt.encode("utf-8")) as document:
+        return _telegram_request("sendDocument", {**reply, "caption": "Prompt đầy đủ cho CapCut Mobile"},
+                                 files={"document": ("capcut_ai_prompt.txt", document, "text/plain")})
+
+
+def _telegram_request(method: str, data: dict, **kwargs) -> int:
     load_dotenv(Path(__file__).resolve().parents[2] / ".env")
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     proxy_url = os.getenv("TELEGRAM_PROXY_URL", "").strip()
     if not token or not chat_id:
         raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.")
-    if archive_path.stat().st_size > TELEGRAM_DOCUMENT_LIMIT:
-        raise ValueError("The ZIP exceeds Telegram's 50 MB document upload limit.")
     timeout_setting = os.getenv("TELEGRAM_UPLOAD_TIMEOUT", "").strip()
     try:
         timeout = float(timeout_setting) if timeout_setting else DEFAULT_TELEGRAM_UPLOAD_TIMEOUT
@@ -166,15 +196,14 @@ def _send_document(archive_path: Path, caption: str) -> int:
         raise ValueError("Set TELEGRAM_UPLOAD_TIMEOUT to a positive number of seconds.") from None
 
     try:
-        with archive_path.open("rb") as document:
-            response = requests.post(
-                f"https://api.telegram.org/bot{token}/sendDocument",
-                data={"chat_id": chat_id, "caption": caption},
-                files={"document": (archive_path.name, document, "application/zip")},
-                timeout=timeout,
-                proxies={"https": proxy_url} if proxy_url else None,
-                allow_redirects=False,
-            )
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/{method}",
+            data={**data, "chat_id": chat_id},
+            timeout=timeout,
+            proxies={"https": proxy_url} if proxy_url else None,
+            allow_redirects=False,
+            **kwargs,
+        )
     except requests.RequestException as exc:
         # Raw exception text may contain the bot token or proxy credentials.
         details = _request_error_details(exc)
@@ -244,7 +273,7 @@ def _cleanup_delivered_bundle(
         pending: set[str] = set()
         for directory in (output_dir / ".runs").glob("*/"):
             record = read_delivery(directory)
-            if record and record["message_id"] is None:
+            if record and not delivery_complete(record):
                 pending.update((record["archive"], record["upload"]))
         archives = sorted(
             (path for path in output_dir.glob("capcut_*.zip")
@@ -272,24 +301,33 @@ def _cleanup_delivered_bundle(
 def _deliver_archive(
     record: DeliveryRecord, output_dir: Path, run_dir: Path | None,
 ) -> int:
-    if record["message_id"] is not None:
-        return record["message_id"]
     archive_path = output_dir / record["upload"]
-    try:
-        message_id = _send_document(archive_path, record["caption"])
-    except (OSError, RuntimeError, ValueError) as exc:
-        suggestion = f' Resume with --resume "{run_dir}".' if run_dir else ""
-        raise RuntimeError(f"ZIP saved to '{archive_path}'. {exc}{suggestion}") from None
-    record["message_id"] = message_id
-    if run_dir:
+    suggestion = f' Resume with --resume "{run_dir}".' if run_dir else ""
+    if record["message_id"] is None:
         try:
-            save_delivery(run_dir, record)
-        except OSError as exc:
-            raise RuntimeError(
-                f"Telegram confirmed message {message_id}, but the delivery receipt could not be saved. "
-                "Check the delivered message before retrying the upload."
-            ) from exc
-    logger.info("Telegram confirmed delivery with message ID %d", message_id)
+            message_id = _send_document(archive_path, record["caption"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RuntimeError(f"ZIP saved to '{archive_path}'. {exc}{suggestion}") from None
+        record["message_id"] = message_id
+        if run_dir:
+            try:
+                save_delivery(run_dir, record)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Telegram confirmed message {message_id}, but the delivery receipt could not be saved. "
+                    "Check the delivered message before retrying the upload."
+                ) from exc
+        logger.info("Telegram confirmed delivery with message ID %d", message_id)
+    message_id = record["message_id"]
+    prompt = record.get("ai_prompt_reply")
+    if not prompt or record.get("ai_prompt_message_id") is not None:
+        return message_id
+    try:
+        record["ai_prompt_message_id"] = _send_ai_prompt(prompt, message_id)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(f"Telegram received the ZIP (#{message_id}). Could not send the AI prompt. {exc}{suggestion}") from None
+    if run_dir:
+        save_delivery(run_dir, record)
     return message_id
 
 
@@ -314,6 +352,13 @@ def resend_zip(path: Path) -> int:
     with ZipFile(path) as archive:
         if not archive.namelist() or archive.testzip() is not None:
             raise ValueError("The ZIP is empty or corrupted.")
+        if AI_HANDOFF_NAME in archive.namelist():
+            handoff = CapCutAIHandoff.model_validate_json(archive.read(AI_HANDOFF_NAME))
+            caption, prompt = _ai_delivery_text("Mẫu AI CapCut · Nhập ZIP → Space → dán prompt trên Mobile", handoff)
+            message_id = _send_document(path, caption)
+            if prompt:
+                _send_ai_prompt(prompt, message_id)
+            return message_id
     return _send_document(path, "CapCut template bundle")
 
 
@@ -373,6 +418,11 @@ def packager_delivery_node(state: AgentState) -> DeliveryUpdate:
             "archive": archive_path.name, "upload": upload_path.name,
             "caption": _summary(state, len(images)), "message_id": None,
         }
+        if state.get("template_kind") == "capcut_ai":
+            spec = CapCutAIHandoff.model_validate_json((asset_dir / AI_HANDOFF_NAME).read_bytes())
+            record["caption"], prompt = _ai_delivery_text(record["caption"], spec)
+            if prompt:
+                record["ai_prompt_reply"] = prompt
         if run_dir:
             save_delivery(run_dir, record)
         handoff = _stage_capcut_upload(state, upload_path)

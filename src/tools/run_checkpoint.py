@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory, mkdtemp
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from pydantic import TypeAdapter
 
@@ -19,9 +19,17 @@ class DeliveryRecord(TypedDict):
     upload: str
     caption: str
     message_id: int | None
+    ai_prompt_reply: NotRequired[str]
+    ai_prompt_message_id: NotRequired[int]
 
 
 RECORD = TypeAdapter(DeliveryRecord)
+
+
+def delivery_complete(record: DeliveryRecord | None) -> bool:
+    return bool(record and record["message_id"] is not None and (
+        not record.get("ai_prompt_reply") or record.get("ai_prompt_message_id") is not None
+    ))
 
 
 def atomic_text(path: Path, value: str) -> None:
