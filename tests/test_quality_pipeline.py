@@ -38,7 +38,7 @@ from src.tools.edit_effects import (
     Pose, beat_accent_pose, motion_pose, transition_pose,
 )
 from src.tools.fcpxml import write_fcpxml
-from src.tools.lyrics import align_lyrics, lyric_layout, parse_lyrics, write_lyrics_srt, youtube_lyric_cues
+from src.tools.lyrics import align_lyrics, lyric_layout, parse_lyrics, tiktok_lyric_cues, write_lyrics_srt, youtube_lyric_cues
 from src.tools.preview_video import _zoom_factor, render_preview
 from src.tools.run_checkpoint import delivery_complete, load_render_checkpoint, read_delivery
 from src.tools.timeline import FPS, TRANSITION_FRAMES, Timeline, build_timeline, slot_motion_keyframes, slot_pose
@@ -236,18 +236,48 @@ class PublishingTests(unittest.TestCase):
                          [tiktok_urls[0], tiktok_urls[1], tiktok_urls[3]])
         download.assert_called_once_with(tiktok_urls[3], "ffmpeg", short_trend=True)
 
-    def test_youtube_login_block_does_not_replace_a_requested_lyric_recording(self):
+    def test_youtube_login_block_tries_tiktok_lyrics_only_for_the_requested_song(self):
+        good_id = "7111111111111111111"
+        wrong_id = "7222222222222222222"
+        plain_id = "7333333333333333333"
+        urls = [f"https://www.tiktok.com/@example/video/{key}" for key in (wrong_id, plain_id, good_id)]
+        clip = {"id": good_id, "title": "Thử lời bài hát", "track": "Bài đã chọn", "duration": 24.0}
+        srt = "1\n00:00:02,250 --> 00:00:03,500\n>> Câu thử [âm nhạc]"
         with (
             patch.object(trend_hunter, "_processed_ids", return_value=set()),
             patch.object(trend_hunter, "_find_youtube_trend",
                          side_effect=trend_hunter.YouTubeAccessBlocked(
                              "YouTube yêu cầu đăng nhập.", "YouTube requires sign-in.",
                          )),
-            patch.object(trend_hunter, "_find_tiktok_trend") as fallback,
+            patch.object(trend_hunter, "_read_tiktok_pages", return_value=urls),
+            patch.object(trend_hunter, "YoutubeDL") as videos,
+            patch.object(trend_hunter, "_download_audio", return_value=(Path("trend.mp3"), clip)) as download,
+            patch.object(trend_hunter.soundfile, "info", return_value=Mock(duration=24.0)),
+            patch.object(trend_hunter, "has_disruptive_audio_gaps", return_value=False),
+            patch.object(trend_hunter, "fingerprint_excerpt", return_value=[]),
         ):
-            with self.assertRaises(trend_hunter.YouTubeAccessBlocked):
-                trend_hunter._find_trend("ffmpeg", song_name="Bài đã chọn", require_lyrics=True)
-        fallback.assert_not_called()
+            videos.return_value.__enter__.return_value.extract_info.side_effect = [
+                {**clip, "id": wrong_id, "track": "Bài khác", "subtitles": {"vi": [{"ext": "srt", "data": srt}]}},
+                {**clip, "id": plain_id},
+                {**clip, "subtitles": {"vi-VN": [{"ext": "srt", "data": srt}]}},
+            ]
+            result = trend_hunter._find_trend("ffmpeg", song_name="Bài đã chọn", require_lyrics=True)
+            self.assertEqual(result.lyric_cues, (LyricCue(start_ms=2250, end_ms=3500, text="Câu thử"),))
+            self.assertTrue(videos.call_args.args[0]["writesubtitles"])
+        download.assert_called_once_with(urls[-1], "ffmpeg", short_trend=False)
+
+    def test_tiktok_webvtt_keeps_cue_timing_and_skips_other_languages(self):
+        data = "WEBVTT\n\n1\n00:02.250 --> 00:03.500 align:center\nCâu thử"
+        with patch("src.tools.lyrics.requests.get") as get:
+            cues = tiktok_lyric_cues({"subtitles": {
+                "en": [{"ext": "vtt", "url": "https://www.tiktok.com/en-captions"}],
+                "vi": [
+                    {"ext": "vtt", "url": "http://127.0.0.1/private"},
+                    {"ext": "vtt", "data": data},
+                ],
+            }})
+        get.assert_not_called()
+        self.assertEqual(cues, [LyricCue(start_ms=2250, end_ms=3500, text="Câu thử")])
 
     def test_tiktok_hashtag_discovery_only_accepts_unique_tiktok_video_links(self):
         page = Mock(url="https://www.tiktok.com/tag/nhactrend")

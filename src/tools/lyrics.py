@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 LRC_TAG = re.compile(r"\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]")
 SRT_TIME = r"(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})"
 SRT_RANGE = re.compile(SRT_TIME + r"\s*-->\s*" + SRT_TIME)
+VTT_TIME = r"(?:(\d{2,}):)?([0-5]\d):([0-5]\d)\.(\d{3})"
+VTT_RANGE = re.compile(VTT_TIME + r"\s*-->\s*" + VTT_TIME)
 CAPTION_MARKUP = re.compile(r"</?(?:b|i|u|s|font|v|c|ruby|rt)\b[^>]*>", re.I)
 SOUND_LABELS = re.compile(
     r"[\[(]\s*(?:âm nhạc|nhạc(?: nền| dạo| phát)?|tiếng nhạc|vỗ tay|tiếng vỗ tay|tiếng cười"
@@ -201,6 +203,64 @@ def youtube_lyric_cues(info: dict) -> list[LyricCue]:
                 except (requests.RequestException, ValueError):
                     logger.debug("Could not read a Vietnamese caption track.")
     return []
+
+
+def tiktok_lyric_cues(info: dict) -> list[LyricCue]:
+    """Load timed Vietnamese captions carried by the selected TikTok video."""
+    for language, subtitles in (info.get("subtitles") or {}).items():
+        if language.casefold().replace("_", "-") not in {"vi", "vi-vn"}:
+            continue
+        for entry in subtitles:
+            if not isinstance(entry, dict) or entry.get("ext") not in ("srt", "vtt"):
+                continue
+            try:
+                if isinstance(entry.get("data"), str):
+                    data = entry["data"].encode("utf-8")
+                else:
+                    address = urlsplit(entry.get("url") or "")
+                    host = address.hostname or ""
+                    domains = ("tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com")
+                    if (address.scheme != "https" or address.username is not None
+                            or address.port not in (443, None)
+                            or not any(host == domain or host.endswith(f".{domain}") for domain in domains)):
+                        continue
+                    with requests.get(address.geturl(), timeout=(4, 10), stream=True, allow_redirects=False) as response:
+                        if response.status_code != 200:
+                            continue
+                        data = bytearray()
+                        for chunk in response.iter_content(chunk_size=8192):
+                            data.extend(chunk)
+                            if len(data) > MAX_LYRIC_BYTES:
+                                raise ValueError("Caption track is too large.")
+                if entry["ext"] == "srt":
+                    cues = parse_lyrics("captions.srt", bytes(data))
+                else:
+                    if len(data) > MAX_LYRIC_BYTES:
+                        continue
+                    cues = _vtt_cues(data.decode("utf-8-sig"))
+                if cues:
+                    return cues
+            except (requests.RequestException, ValueError):
+                logger.debug("Could not read a Vietnamese TikTok caption track.")
+    return []
+
+
+def _vtt_cues(content: str) -> list[LyricCue]:
+    if not content.startswith("WEBVTT"):
+        return []
+    cues = []
+    for block in re.split(r"\n[ \t]*\n", content.replace("\r\n", "\n").strip())[1:]:
+        lines = block.splitlines()
+        for index, line in enumerate(lines[:2]):
+            if not (match := VTT_RANGE.match(line)):
+                continue
+            start = _clock(tuple(part or "0" for part in match.groups()[:4]))
+            end = _clock(tuple(part or "0" for part in match.groups()[4:]))
+            text = clean_lyric_text("\n".join(lines[index + 1:]))
+            if 0 <= start < end and 0 < len(text) <= 300:
+                cues.append(LyricCue(start_ms=start, end_ms=end, text=text))
+            break
+    return sorted(cues, key=lambda cue: cue.start_ms) if len(cues) <= 2000 else []
 
 
 def _ordered_lyrics(cues: list[LyricCue]) -> list[LyricCue]:

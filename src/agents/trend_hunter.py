@@ -33,7 +33,7 @@ from src.tools.audio_excerpt import (
 )
 from src.tools.llm import invoke_structured, run_9router_request
 from src.tools.localized_error import LocalizedError
-from src.tools.lyrics import youtube_lyric_cues
+from src.tools.lyrics import tiktok_lyric_cues, youtube_lyric_cues
 
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[2]
@@ -675,47 +675,72 @@ def _find_youtube_trend(
 
 def _find_tiktok_trend(
     used: set[str], ffmpeg: str, archetype: str, *, prefer_short: bool,
+    song_name: str = "", require_lyrics: bool = False,
 ) -> DiscoveredTrend:
     """Try public TikTok clips while keeping the same music and duration checks."""
-    tags = ("nhacchill", "nhactamtrang", "nhactrend") if archetype == "lyric_vibe" else (
+    lyric_style = require_lyrics or archetype == "lyric_vibe"
+    tags = ("nhacchill", "nhactamtrang", "nhactrend") if lyric_style else (
         "nhactrend", "nhacremix", "nhaccapcut",
     )
-    urls = _read_tiktok_pages(lambda page: read_public_tiktok_videos(page, tags))
-    max_duration = MAX_STANDARD_TREND_SECONDS if prefer_short else MAX_TREND_SECONDS
+    query = f"{song_name} lời bài hát" if song_name else (
+        "nhạc Việt chill lời bài hát" if lyric_style else "nhạc trend CapCut Việt Nam remix"
+    )
+    urls = _read_tiktok_pages(lambda page: read_public_tiktok_videos(page, () if song_name else tags, query=query))
+    if not urls:
+        raise TrendUnavailable(
+            "TikTok chưa trả về video công khai từ trang tìm kiếm hoặc hashtag.",
+            "TikTok did not return any public videos from its search or hashtag pages.",
+        )
+    prefer_short = prefer_short and not song_name
+    max_duration = MAX_SOURCE_SECONDS if song_name else (
+        MAX_STANDARD_TREND_SECONDS if prefer_short else MAX_TREND_SECONDS
+    )
     preferred_min, preferred_max = PREFERRED_STANDARD_SECONDS
-    ranked: list[tuple[bool, float, TrendTrack, str]] = []
+    ranked: list[tuple[bool, float, TrendTrack, str, list[LyricCue]]] = []
     now = datetime.now(UTC)
-    if urls:
-        with YoutubeDL({**SINGLE_VIDEO_OPTIONS, "skip_download": True}) as videos:
-            for url in urls:
-                match = VIDEO_PATH.fullmatch(urlsplit(url).path)
-                if not match or match["id"] in used:
+    with YoutubeDL({**SINGLE_VIDEO_OPTIONS, "skip_download": True, "writesubtitles": require_lyrics}) as videos:
+        for url in urls:
+            match = VIDEO_PATH.fullmatch(urlsplit(url).path)
+            if not match or (not song_name and match["id"] in used):
+                continue
+            try:
+                info = videos.extract_info(url, download=False)
+                if not info or info.get("id") != match["id"] or info.get("is_live"):
                     continue
-                try:
-                    info = videos.extract_info(url, download=False)
-                    if not info or info.get("id") != match["id"] or _music_rejection(info) or info.get("is_live"):
-                        continue
-                    duration = info.get("duration")
-                    if not isinstance(duration, (int, float)) or not MIN_TREND_SECONDS <= duration <= max_duration:
-                        continue
-                    track = _track_from_info(info)
-                except (*MEDIA_ERRORS, ValueError) as exc:
-                    logger.info("Could not inspect TikTok video %s (%s).", match["id"], type(exc).__name__)
+                duration = info.get("duration")
+                if not isinstance(duration, (int, float)) or not MIN_TREND_SECONDS <= duration <= max_duration:
                     continue
-                preferred = not prefer_short or preferred_min <= duration <= preferred_max
-                score = _trend_score(track, topic="", now=now, archetype=archetype, tags=_tags(info))
-                ranked.append((preferred, score, track, url))
+                if song_name:
+                    sound_title = info.get("track")
+                    if (not isinstance(sound_title, str) or _keyword_text(sound_title) != _keyword_text(song_name)
+                            or _non_music_rejection(info)):
+                        continue
+                elif _music_rejection(info):
+                    continue
+                track = _track_from_info(info)
+                captions = tiktok_lyric_cues(info) if require_lyrics else []
+                if require_lyrics and not any(cue.start_ms < duration * 1000 for cue in captions):
+                    logger.info("Skipped TikTok video %s because timed Vietnamese captions were unavailable.", track.video_id)
+                    continue
+            except (*MEDIA_ERRORS, ValueError) as exc:
+                logger.info("Could not inspect TikTok video %s (%s).", match["id"], type(exc).__name__)
+                continue
+            preferred = not prefer_short or preferred_min <= duration <= preferred_max
+            score = _trend_score(track, topic=query, now=now, archetype=archetype, tags=_tags(info))
+            ranked.append((preferred, score, track, url, captions))
     logger.info("TikTok discovery found %d public video links and %d eligible clips.", len(urls), len(ranked))
-    fingerprints = _audio_history() if ranked else {}
-    for _, _, track, url in sorted(ranked, key=lambda item: (-item[0], -item[1], item[2].video_id)):
+    fingerprints = _audio_history() if ranked and not song_name else {}
+    for _, _, track, url, captions in sorted(ranked, key=lambda item: (-item[0], -item[1], item[2].video_id)):
         try:
-            audio_path, info = _download_audio(url, ffmpeg, short_trend=True)
+            audio_path, info = _download_audio(url, ffmpeg, short_trend=not song_name)
             if info.get("id") != track.video_id:
                 continue
             duration = soundfile.info(audio_path).duration
             if not MIN_TREND_SECONDS <= duration <= max_duration or duration + 1 < info["duration"]:
                 continue
             if has_disruptive_audio_gaps(audio_path):
+                continue
+            if require_lyrics and not any(cue.start_ms < duration * 1000 for cue in captions):
                 continue
             fingerprint = fingerprint_excerpt(audio_path)
         except (*MEDIA_ERRORS, ValueError) as exc:
@@ -724,7 +749,14 @@ def _find_tiktok_trend(
         if any(excerpts_match(fingerprint, known) for known in fingerprints.values()):
             continue
         return DiscoveredTrend(TIKTOK_FALLBACK, url, track.model_copy(update={"duration": duration}),
-                               audio_path, info, fingerprint=tuple(fingerprint))
+                               audio_path, info, fingerprint=tuple(fingerprint), lyric_cues=tuple(captions))
+    if require_lyrics:
+        subject = f" cho «{song_name}»" if song_name else ""
+        subject_en = f" for “{song_name}”" if song_name else ""
+        raise TrendUnavailable(
+            f"TikTok chưa có video đạt bộ lọc âm thanh và có phụ đề tiếng Việt kèm mốc thời gian{subject}.",
+            f"No TikTok video passed the audio filters with timed Vietnamese captions{subject_en}.",
+        )
     raise TrendUnavailable(
         f"TikTok không có bản nhạc công khai chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây.",
         f"No unused public TikTok recording passed the {MIN_TREND_SECONDS}–{max_duration} second filters.",
@@ -743,11 +775,10 @@ def _find_trend(
         trend = _find_youtube_trend(used, ffmpeg, songs, archetype, song_name=song_name, require_lyrics=require_lyrics,
                                     prefer_short=prefer_short)
     except TrendUnavailable as youtube_error:
-        if song_name or require_lyrics:
-            raise
-        logger.info("%s Đang tự tìm bản nhạc công khai trên TikTok.", youtube_error)
+        logger.info("%s Trying public TikTok videos.", youtube_error.english)
         try:
-            trend = _find_tiktok_trend(used, ffmpeg, archetype, prefer_short=prefer_short)
+            trend = _find_tiktok_trend(used, ffmpeg, archetype, prefer_short=prefer_short, song_name=song_name,
+                                      require_lyrics=require_lyrics)
         except TrendUnavailable as fallback_error:
             raise TrendUnavailable(
                 f"{youtube_error} {fallback_error}",
@@ -777,7 +808,19 @@ def trend_hunter_node(
                 f"Could not download or extract audio from the supplied video ({type(exc).__name__}). "
                 "Check that the video is public and playable."
             ) from None
-        captions = youtube_lyric_cues(info) if require_lyrics else []
+        captions = []
+        if require_lyrics:
+            host = urlsplit(url).hostname or ""
+            if host == "tiktok.com" or host.endswith(".tiktok.com"):
+                try:
+                    with YoutubeDL({**SINGLE_VIDEO_OPTIONS, "skip_download": True, "writesubtitles": True}) as videos:
+                        detail = videos.extract_info(url, download=False)
+                    if detail and detail.get("id") == info.get("id"):
+                        captions = tiktok_lyric_cues(detail)
+                except (*MEDIA_ERRORS, ValueError) as exc:
+                    logger.info("Could not inspect TikTok captions (%s).", type(exc).__name__)
+            else:
+                captions = youtube_lyric_cues(info)
         if require_lyrics and not captions:
             raise ValueError("Video đã chọn không có phụ đề tiếng Việt đọc được. "
                              "Dán link bản có phụ đề hoặc tải tệp LRC/SRT của đúng bản nhạc.")

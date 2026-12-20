@@ -2,7 +2,7 @@
 
 import logging
 import re
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeout
 
@@ -39,19 +39,23 @@ def read_creative_center_songs(page: Page) -> list[str]:
     return list(dict.fromkeys(song for song in songs if 2 <= len(song) <= 100))[:MAX_TRENDING_SONGS]
 
 
-def read_public_tiktok_videos(page: Page, tags: tuple[str, ...]) -> list[str]:
-    """Collect individual video links exposed on public music hashtag pages."""
+def read_public_tiktok_videos(page: Page, tags: tuple[str, ...], *, query: str = "") -> list[str]:
+    """Collect individual video links exposed by public search and hashtag pages."""
     candidates: dict[str, str] = {}
-    for tag in tags:
+    pages = [f"https://www.tiktok.com/tag/{tag}" for tag in tags]
+    if query:
+        pages.insert(0, f"https://www.tiktok.com/search?{urlencode({'q': query})}")
+    for url in pages:
+        section = urlsplit(url).path
         try:
-            response = page.goto(f"https://www.tiktok.com/tag/{tag}", wait_until="domcontentloaded", timeout=8500)
+            response = page.goto(url, wait_until="domcontentloaded", timeout=8500)
             if response is not None and response.status >= 400:
-                logger.info("TikTok #%s returned HTTP %d.", tag, response.status)
+                logger.info("TikTok %s returned HTTP %d.", section, response.status)
                 continue
             links = page.locator(VIDEO_LINKS)
             links.first.wait_for(state="attached", timeout=3500)
         except PlaywrightTimeout:
-            logger.info("TikTok #%s did not expose public videos.", tag)
+            logger.info("TikTok %s did not expose public videos.", section)
             continue
         for href in links.evaluate_all("(links) => links.map((link) => link.href)"):
             parsed = urlsplit(urljoin(page.url, href))
