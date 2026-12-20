@@ -32,6 +32,7 @@ from src.tools.audio_excerpt import (
     MAX_SOURCE_SECONDS, MIN_SOURCE_SECONDS, excerpts_match, fingerprint_excerpt, has_disruptive_audio_gaps,
 )
 from src.tools.llm import invoke_structured, run_9router_request
+from src.tools.localized_error import LocalizedError
 from src.tools.lyrics import youtube_lyric_cues
 
 logger = logging.getLogger(__name__)
@@ -106,7 +107,7 @@ SOUNDCLOUD_TOPICS = (
 )
 
 
-class TrendUnavailable(RuntimeError):
+class TrendUnavailable(LocalizedError):
     """The current source had no usable public recording."""
 
 
@@ -373,7 +374,10 @@ def _search_tracks(
                     skipped["metadata requires login"] += 1
                     consecutive_login_blocks += 1
                     if consecutive_login_blocks >= 2 and not ranked:
-                        raise YouTubeAccessBlocked("YouTube yêu cầu đăng nhập khi đọc metadata của nhiều video.") from None
+                        raise YouTubeAccessBlocked(
+                            "YouTube yêu cầu đăng nhập khi đọc thông tin của nhiều video.",
+                            "YouTube requires sign-in to read metadata for several videos.",
+                        ) from None
                 else:
                     skipped["metadata request failed"] += 1
                     consecutive_login_blocks = 0
@@ -597,7 +601,10 @@ def _find_youtube_trend(
                                             song_name=song_name, max_duration=max_duration)
             except DownloadError as exc:
                 if _youtube_requires_login(exc):
-                    raise YouTubeAccessBlocked("YouTube yêu cầu đăng nhập khi tìm video.") from None
+                    raise YouTubeAccessBlocked(
+                        "YouTube yêu cầu đăng nhập khi tìm video.",
+                        "YouTube requires sign-in to search for videos.",
+                    ) from None
                 outcomes["search failures"] += 1
                 logger.warning("YouTube search failed for %r (%s).", topic, type(exc).__name__)
                 continue
@@ -635,7 +642,10 @@ def _find_youtube_trend(
                 continue
         except DownloadError as exc:
             if _youtube_requires_login(exc):
-                raise YouTubeAccessBlocked("YouTube yêu cầu đăng nhập khi tải nhạc.") from None
+                raise YouTubeAccessBlocked(
+                    "YouTube yêu cầu đăng nhập khi tải nhạc.",
+                    "YouTube requires sign-in to download audio.",
+                ) from None
             outcomes["download failures"] += 1
             logger.warning("Could not download the audio for %s (%s).", track.video_id, type(exc).__name__)
             continue
@@ -654,10 +664,16 @@ def _find_youtube_trend(
     logger.info("YouTube discovery ended without a selected track: %s.", dict(outcomes))
     if require_lyrics:
         subject = f" cho «{song_name}»" if song_name else ""
-        raise TrendUnavailable(f"Chưa tìm được video có lời tiếng Việt kèm mốc thời gian{subject}. "
-                               "Thử dán link của một bản có phụ đề hoặc kèm tệp LRC/SRT của đúng bản nhạc.")
+        subject_en = f" for “{song_name}”" if song_name else ""
+        raise TrendUnavailable(
+            f"Chưa tìm được video có lời tiếng Việt kèm mốc thời gian{subject}. "
+            "Thử dán link của một bản có phụ đề hoặc kèm tệp LRC/SRT của đúng bản nhạc.",
+            f"No video with timed Vietnamese lyrics was found{subject_en}. "
+            "Try a video with captions or attach an LRC/SRT file for the exact recording.",
+        )
     raise TrendUnavailable(
-        f"YouTube không cung cấp bản nhạc chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây."
+        f"YouTube không cung cấp bản nhạc chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây.",
+        f"No unused YouTube recording passed the {MIN_TREND_SECONDS}–{max_duration} second filters.",
     )
 
 
@@ -729,7 +745,8 @@ def _find_soundcloud_trend(
         return DiscoveredTrend(SOUNDCLOUD_FALLBACK, url, track.model_copy(update={"duration": duration}),
                                audio_path, info, topic=topic, fingerprint=tuple(fingerprint))
     raise TrendUnavailable(
-        f"SoundCloud không cung cấp bản nhạc chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây."
+        f"SoundCloud không cung cấp bản nhạc chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây.",
+        f"No unused SoundCloud recording passed the {MIN_TREND_SECONDS}–{max_duration} second filters.",
     )
 
 
@@ -751,7 +768,10 @@ def _find_trend(
         try:
             trend = _find_soundcloud_trend(used, ffmpeg, songs, archetype, prefer_short=prefer_short)
         except TrendUnavailable as fallback_error:
-            raise TrendUnavailable(f"{youtube_error} {fallback_error}") from None
+            raise TrendUnavailable(
+                f"{youtube_error} {fallback_error}",
+                f"{youtube_error.english} {fallback_error.english}",
+            ) from None
     logger.info("Trend source: %s. Selected %s with %d views.", trend.source, trend.track.video_id,
                 trend.track.view_count)
     return trend

@@ -238,7 +238,9 @@ class PublishingTests(unittest.TestCase):
         with (
             patch.object(trend_hunter, "_processed_ids", return_value=set()),
             patch.object(trend_hunter, "_find_youtube_trend",
-                         side_effect=trend_hunter.YouTubeAccessBlocked("Metadata requires login")),
+                         side_effect=trend_hunter.YouTubeAccessBlocked(
+                             "YouTube yêu cầu đăng nhập.", "YouTube requires sign-in.",
+                         )),
             patch.object(trend_hunter, "_find_soundcloud_trend") as fallback,
         ):
             with self.assertRaises(trend_hunter.YouTubeAccessBlocked):

@@ -368,7 +368,7 @@ def production() -> None:
             f'<div class="pipeline-meter" aria-hidden="true">{segments}</div></div>'
         )
         if job and job.error:
-            st.error(job.error)
+            st.error(tr(job.error, job.error_en or job.error))
         if directory and review_pending:
             review_photos(directory, state, running=running)
         rows: list[str] = []

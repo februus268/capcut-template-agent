@@ -10,6 +10,7 @@ import requests
 from dotenv import load_dotenv
 
 from src.schemas.state import AgentState
+from src.tools.localized_error import LocalizedError
 from src.tools.run_checkpoint import delivery_complete, load_render_checkpoint, new_run_directory, read_delivery
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,6 +26,7 @@ class StudioJob:
     stages: dict[str, str] = field(default_factory=dict)
     running: bool = False
     error: str = ""
+    error_en: str = ""
 
 
 def router_available() -> bool:
@@ -119,11 +121,14 @@ class StudioJobs:
         except Exception as exc:
             with self._lock:
                 error = str(exc)
+                error_en = exc.english if isinstance(exc, LocalizedError) else ""
                 for name in ("API_KEY", "GEMINI_API_KEY", "POLLINATIONS_API_KEY", "CLOUDFLARE_API_TOKEN",
                              "TELEGRAM_BOT_TOKEN"):
                     if secret := os.getenv(name):
                         error = error.replace(secret, "[ẩn]")
+                        error_en = error_en.replace(secret, "[redacted]")
                 job.error = error[:1500] or type(exc).__name__
+                job.error_en = error_en[:1500]
                 logger.warning("Studio run %s failed (%s)", job.directory.name, type(exc).__name__)
         finally:
             with self._lock:
