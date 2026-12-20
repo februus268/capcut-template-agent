@@ -169,6 +169,7 @@ class DirectorUpdate(TypedDict):
     blueprint: TemplateBlueprint
     copy_archetype: NotRequired[CopyArchetype]
     directed_effects: NotRequired[bool]
+    edit_plan_version: NotRequired[int]
     capcut_ai_media: NotRequired[CapCutAIMedia]
     capcut_ai_model: NotRequired[str]
 
@@ -238,6 +239,7 @@ class AgentState(TypedDict):
     bpm: NotRequired[float | None]
     copy_archetype: NotRequired[CopyArchetype]
     directed_effects: NotRequired[bool]
+    edit_plan_version: NotRequired[int]
     audio_duration: NotRequired[float]
     beat_drop_timestamps: NotRequired[list[float]]
     main_drop_timestamp: NotRequired[float | None]

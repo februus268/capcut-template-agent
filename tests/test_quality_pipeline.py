@@ -33,7 +33,10 @@ from src.tools.capcut_ai import (
     AI_HANDOFF_NAME, CapCutAIHandoff, choose_capcut_ai_media, choose_capcut_ai_model, desktop_ai_source_frames,
     single_photo_slots, write_ai_handoff,
 )
-from src.tools.edit_effects import MOTIONS, TRANSITIONS, Pose, beat_accent_pose, motion_pose, transition_pose
+from src.tools.edit_effects import (
+    MOTIONS, REVEAL_GRAPHICS, STANDARD_EDIT_VERSION, TRANSITIONS, ZOOM_MOTIONS,
+    Pose, beat_accent_pose, motion_pose, transition_pose,
+)
 from src.tools.fcpxml import write_fcpxml
 from src.tools.lyrics import align_lyrics, lyric_layout, parse_lyrics, write_lyrics_srt, youtube_lyric_cues
 from src.tools.preview_video import _zoom_factor, render_preview
@@ -315,6 +318,7 @@ class PublishingTests(unittest.TestCase):
             self.assertEqual(brief["winning_template_examples"][0]["archetype"], "hook_only")
             self.assertEqual(brief["Real Viral CapCut Benchmarks"][0]["slot_count"], 5)
             self.assertTrue(result["directed_effects"])
+            self.assertEqual(result["edit_plan_version"], STANDARD_EDIT_VERSION)
             self.assertEqual(result["blueprint"].seo_titles, SEO_TITLES)
             invoke.return_value = blueprint.model_copy(update={"seo_hashtags": []})
             with self.assertRaisesRegex(ValueError, "three SEO titles and five SEO hashtags"):
@@ -1317,6 +1321,60 @@ class QualityPipelineTests(unittest.TestCase):
             self.assertTrue(all(slot.motion in {"none", "soft_breathe"} for slot in timeline.slots))
             self.assertTrue(all(slot.transition in {"hard_cut", "dissolve"} for slot in timeline.slots))
             self.assertEqual(timeline.main_drop_frame, 120)
+
+    def test_new_standard_remix_has_varied_direction_and_editable_drop_overlay(self):
+        from src.tools.edit_planner import select_edit
+
+        boundaries = [0., 2., 4., 4.5, 5., 5.5, 7., 10., 12.]
+        slots = [BeatSlot(index=i, start_time=start, end_time=end, duration=end - start)
+                 for i, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1)]
+        blueprint = TemplateBlueprint(theme="Lookbook thời trang", archetype="hook_only", scenes=[
+            SceneBlueprint(slot_index=slot.index, description="Outfit", visual_prompt="Streetwear portrait",
+                           capcut_transition="zoom_match", capcut_effect="beat_pump",
+                           text_hook_vi="Bộ này lên hình xịn ghê" if slot.index == 1 else "")
+            for slot in slots
+        ])
+        state: AgentState = {"slots": slots, "blueprint": blueprint, "directed_effects": True,
+                             "edit_plan_version": STANDARD_EDIT_VERSION, "bpm": 144., "copy_archetype": "upbeat",
+                             "main_drop_timestamp": 4., "beat_drop_timestamps": [5., 7.],
+                             "strong_beat_timestamps": [4.5, 5.5], "beat_grid_timestamps": [n / 2 for n in range(24)]}
+        plan = build_timeline(slots, blueprint, "audio.wav", {**state, **select_edit(state)})
+        self.assertEqual([slot.start_frame for slot in plan.slots], [round(t * FPS) for t in boundaries[:-1]])
+        self.assertEqual(plan.slots[-1].end_frame, 12 * FPS)
+        self.assertEqual((plan.slots[0].motion, plan.slots[0].transition), ("none", "hard_cut"))
+        self.assertEqual((plan.slots[-1].motion, plan.slots[-1].transition), ("none", "hard_cut"))
+        self.assertEqual([(slot.start_frame, slot.transition) for slot in plan.slots if slot.transition in REVEAL_GRAPHICS],
+                         [(4 * FPS, "shutter_reveal")])
+        self.assertTrue(all(not slot.beat_motion_frames and slot.motion not in ZOOM_MOTIONS for slot in plan.slots))
+        self.assertGreaterEqual(len({slot.transition for slot in plan.slots}), 3)
+        self.assertGreaterEqual(len({slot.motion for slot in plan.slots} - {"none"}), 3)
+        self.assertTrue(any(
+            len({(pose.x, pose.y, pose.angle) for _, pose in slot_motion_keyframes(slot, FPS)}) > 1
+            for slot in plan.slots[1:-1]
+        ))
+        travel = build_timeline(slots, blueprint, "audio.wav", {**state, "custom_idea": "Photo dump đi du lịch"})
+        self.assertEqual(travel.slots[2].transition, "film_leak")
+        ballad = build_timeline(slots, blueprint, "audio.wav", {**state, "custom_idea": "Nhạc ballad lãng mạn"})
+        self.assertFalse(any(slot.transition in REVEAL_GRAPHICS or slot.beat_motion_frames for slot in ballad.slots))
+        self.assertTrue(all(slot.motion not in ZOOM_MOTIONS for slot in ballad.slots))
+        if find_spec("pycapcut") is not None:
+            from src.tools.capcut_draft import export_draft
+
+            with TemporaryDirectory() as scratch:
+                folder = Path(scratch).resolve()
+                audio = folder / plan.audio
+                sf.write(audio, np.zeros(8000 * 12), 8000)
+                image_path = folder / "portrait.jpg"
+                with Image.new("RGB", (90, 160), "#83514b") as image:
+                    image.save(image_path)
+                draft = export_draft(plan, folder / "drafts", "fashion", audio,
+                                     {slot.index: image_path for slot in plan.slots})
+                content = json.loads((draft / "draft_content.json").read_text(encoding="utf-8-sig"))
+                self.assertEqual(sorted(track["type"] for track in content["tracks"]),
+                                 ["audio", "text", "video", "video"])
+                self.assertTrue((draft / "media" / "shutter_reveal.png").is_file())
+                self.assertFalse(content["materials"].get("effects"))
+                self.assertFalse(content["materials"].get("transitions"))
 
     def test_fast_lyric_edit_uses_beat_keyframes_without_adding_photo_slots(self):
         slots = [BeatSlot(index=i + 1, start_time=i * 6., end_time=(i + 1) * 6., duration=6.)

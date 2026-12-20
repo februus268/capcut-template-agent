@@ -7,7 +7,10 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from src.schemas.state import AgentState, EditProfile, EditSelection
 from src.tools.capcut_learner import TemplateBenchmark, load_benchmark_library
-from src.tools.edit_effects import ACCENT_MOTIONS, ACCENT_TRANSITIONS, LIGHT_TRANSITIONS, normalized_style
+from src.tools.edit_effects import (
+    ACCENT_MOTIONS, ACCENT_TRANSITIONS, LIGHT_TRANSITIONS, REVEAL_GRAPHICS, STANDARD_EDIT_VERSION, ZOOM_MOTIONS,
+    normalized_style,
+)
 from src.tools.timeline import Timeline, build_timeline, gentle_standard_edit
 
 logger = logging.getLogger(__name__)
@@ -57,13 +60,13 @@ def _matches(timeline: Timeline, energetic: bool) -> list[TemplateBenchmark]:
     return compatible[:3]
 
 
-def _score(timeline: Timeline, energetic: bool, target: float) -> float:
+def _score(timeline: Timeline, energetic: bool, target: float, *, varied_direction: bool = False) -> float:
     slots = timeline.slots
     strong = [slot for slot in slots[1:-1] if slot.accent != "none"]
     accented = [
         slot for slot in slots[1:-1]
         if slot.motion in ACCENT_MOTIONS or slot.transition in ACCENT_TRANSITIONS | LIGHT_TRANSITIONS
-        or slot.transition == "zoom_match"
+        or slot.transition == "zoom_match" or (varied_direction and slot.transition in REVEAL_GRAPHICS)
     ]
     alignment = sum(slot.accent != "none" for slot in accented) / max(1, len(accented))
     coverage = sum(slot in accented for slot in strong) / max(1, len(strong))
@@ -79,6 +82,11 @@ def _score(timeline: Timeline, energetic: bool, target: float) -> float:
         main_drop = next((slot for slot in strong if slot.accent == "main_drop"), None)
         score += 1.25 if main_drop is not None and main_drop in accented else 0
     diversity = len({(slot.transition, slot.motion) for slot in slots})
+    if varied_direction:
+        transitions = {slot.transition for slot in slots} - {"hard_cut"}
+        motions = {slot.motion for slot in slots} - ZOOM_MOTIONS - {"none"}
+        score += 0.40 * min(len(transitions), 4) + 0.40 * min(len(motions), 4)
+        score -= sum(slot.motion in ZOOM_MOTIONS or bool(slot.beat_motion_frames) for slot in slots) * 0.7
     return score + min(diversity, 6 if energetic else 4) * 0.15
 
 
@@ -98,6 +106,7 @@ def select_edit(state: AgentState) -> AgentState:
     )
     references = _matches(baseline, energetic)
     observations = load_edit_observations()
+    varied_direction = state.get("edit_plan_version") == STANDARD_EDIT_VERSION
     target = 0.45 if energetic else 0.08
     scores: dict[EditProfile, float] = {}
     profiles: tuple[EditProfile, ...] = ("director", "beat_accents", "clean_holds")
@@ -111,7 +120,7 @@ def select_edit(state: AgentState) -> AgentState:
             for item in references if (note := observations.get(item.template_id)) and note.profile == profile
         )
         # Observed references break close calls. Onset alignment and readable holds decide larger differences.
-        scores[profile] = round(_score(candidate, energetic, target) + 0.2 * observed, 3)
+        scores[profile] = round(_score(candidate, energetic, target, varied_direction=varied_direction) + 0.2 * observed, 3)
     winner = max(profiles, key=scores.__getitem__)
     logger.info("Selected timeline profile %s from %s.", winner, scores)
     return {"edit_selection": EditSelection(

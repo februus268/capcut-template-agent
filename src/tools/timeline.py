@@ -7,11 +7,14 @@ from typing import Literal, cast
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from src.schemas.state import MOTION_ARCHETYPES, AgentState, BeatSlot, EditSelection, SeoHashtag, SeoTitle, TemplateBlueprint
+from src.schemas.state import (
+    MOTION_ARCHETYPES, AgentState, BeatSlot, EditProfile, EditSelection, SceneBlueprint, SeoHashtag,
+    SeoTitle, TemplateBlueprint,
+)
 from src.tools.beat_analyzer import RAPID_SLOT_SECONDS
 from src.tools.edit_effects import (
     ACCENT_MOTIONS, ACCENT_TRANSITIONS, BEAT_ACCENT_FRAMES, FLASH_SECONDS,
-    LIGHT_TRANSITIONS, MOTIONS, QUICK_MOTIONS, REVEAL_GRAPHICS, TRANSITIONS,
+    LIGHT_TRANSITIONS, MOTIONS, QUICK_MOTIONS, REVEAL_GRAPHICS, STANDARD_EDIT_VERSION, TRANSITIONS, ZOOM_MOTIONS,
     Edit, Motion, Pose, Transition, beat_accent_pose, motion_pose, normalized_style, theme_edits,
 )
 from src.tools.lyrics import LyricFrameCue, align_lyrics, clean_lyric_text
@@ -168,6 +171,15 @@ _GENTLE_MOTIONS = {
     "none", "slow_zoom", "soft_breathe", "portrait_float", "micro_pull", "arc_left", "arc_right",
     "glide_down", "drift_left", "drift_right", "pull_back",
 }
+_DIRECTIONAL_HOLDS: tuple[Edit, ...] = (
+    ("hard_cut", "arc_left"), ("slide_left", "glide_up"), ("dissolve", "portrait_float"),
+    ("hard_cut", "arc_right"), ("lift_away", "detail_scan_left"),
+)
+_DIRECTIONAL_ACCENTS: tuple[Edit, ...] = (
+    ("sweep_northeast", "diagonal_rise_right"), ("roll_right", "shutter_jolt"),
+    ("push_up", "glide_up"), ("sweep_southwest", "kick_left"),
+)
+_ZOOM_TRANSITIONS = {"zoom_through", "zoom_match", "soft_zoom_blend", "pull_match"}
 
 
 def _edit_style_context(state: AgentState, blueprint: TemplateBlueprint) -> tuple[str, str]:
@@ -199,6 +211,59 @@ def _remix_beats(state: AgentState, blueprint: TemplateBlueprint, origin: float)
     beats = [*state.get("beat_grid_timestamps", []), *state.get("strong_beat_timestamps", []),
              *state.get("beat_drop_timestamps", [])]
     return sorted({round((point - origin) * FPS) for point in beats})
+
+
+def _standard_edit(
+    scene: SceneBlueprint, index: int, count: int, *, energetic: bool, gentle: bool,
+    accent: str, use_accent: bool, profile: EditProfile, style: str,
+    palette: tuple[tuple[Edit, ...], tuple[Edit, ...]], previous: TimelineSlot | None,
+) -> Edit:
+    if previous is None:
+        return "hard_cut", "none"
+    ending = index == count - 1
+    if ending and (not energetic or accent != "main_drop"):
+        return "hard_cut", "none"
+
+    holds, accents = palette
+    holding = holds[(index - 1) % len(holds)]
+    direction = _DIRECTIONAL_ACCENTS[(index - 1) % len(_DIRECTIONAL_ACCENTS)]
+    hit = accents[(index - 1) % len(accents)]
+    transition, motion = holding
+    if energetic and accent == "main_drop":
+        if re.search(r"\b(?:neon|cyberpunk|chrome|dem|night|sieu xe|khoe xe)\b", style):
+            transition = "prism_reveal"
+        elif re.search(r"\b(?:du lich|photo dump|recap|travel|hoang hon)\b", style):
+            transition = "film_leak"
+        else:
+            transition = "shutter_reveal"
+        motion = "none" if ending else hit[1]
+    elif energetic and use_accent and profile != "clean_holds":
+        transition = direction[0] if hit[0] in _ZOOM_TRANSITIONS | LIGHT_TRANSITIONS else hit[0]
+        motion = hit[1]
+    elif profile == "clean_holds" or scene.text_hook_vi.strip():
+        transition = "dissolve" if index % 3 == 0 else "hard_cut"
+        motion = "portrait_float" if scene.text_hook_vi.strip() else motion
+
+    if profile == "director" and energetic and use_accent and accent != "main_drop":
+        motion_hint = scene.capcut_effect.strip().casefold()
+        transition_hint = scene.capcut_transition.strip().casefold()
+        if motion_hint in QUICK_MOTIONS and motion_hint not in ZOOM_MOTIONS and motion_hint != "bass_bounce":
+            motion = cast(Motion, motion_hint)
+        if transition_hint in ACCENT_TRANSITIONS and transition_hint not in _ZOOM_TRANSITIONS:
+            transition = cast(Transition, transition_hint)
+
+    if motion in ZOOM_MOTIONS or motion == "bass_bounce":
+        motion = direction[1] if energetic and use_accent else ("arc_left" if index % 2 else "arc_right")
+    if motion == previous.motion and motion != "none":
+        motion = "glide_down" if previous.motion != "glide_down" else "arc_right"
+    if transition == previous.transition:
+        transition = "hard_cut"
+    if gentle:
+        if transition not in _GENTLE_TRANSITIONS:
+            transition = "dissolve" if index % 2 else "hard_cut"
+        if motion not in _GENTLE_MOTIONS:
+            motion = "portrait_float" if index % 2 else "glide_down"
+    return transition, motion
 
 
 def _ai_reveal_edit(
@@ -244,20 +309,29 @@ def build_timeline(
     directed = state.get("directed_effects", False)
     ai_reveal = directed and state.get("template_kind") == "capcut_ai"
     lyric_video = bool(state.get("lyric_background_source"))
+    standard_direction = (directed and not ai_reveal and not lyric_video
+                          and state.get("edit_plan_version") == STANDARD_EDIT_VERSION)
     gentle = gentle_standard_edit(state, blueprint)
     selection = state.get("edit_selection")
     if gentle and selection and selection.profile == "beat_accents":
         selection = None
     profile = selection.profile if selection else "director"
-    remix_beats = [] if gentle or lyric_video or profile == "clean_holds" else _remix_beats(state, blueprint, origin)
-    energetic = not gentle and (
+    remix_beats = ([] if standard_direction or gentle or lyric_video or profile == "clean_holds"
+                   else _remix_beats(state, blueprint, origin))
+    direct_style, theme_style = _edit_style_context(state, blueprint)
+    standard_style = normalized_style(state.get("custom_idea", "")).strip() or f"{theme_style} {direct_style}"
+    standard_energy = (state.get("copy_archetype") == "upbeat" or blueprint.archetype in MOTION_ARCHETYPES
+                       or bool(_REMIX_STYLE.search(f"{direct_style} {theme_style}")) or (state.get("bpm") or 0) >= 128)
+    legacy_energy = (
         bool(remix_beats) or blueprint.archetype in MOTION_ARCHETYPES or blueprint.archetype == "pure_beat_sync"
         or (blueprint.archetype == "hook_only" and state.get("copy_archetype") == "upbeat")
     )
+    energetic = not gentle and (standard_energy if standard_direction else legacy_energy)
     track = state.get("trend_track")
     palette = theme_edits(state.get("custom_idea", ""), blueprint.theme, track.title if track else "") if directed else None
     last_pulse = -FPS
     last_flash = -FPS
+    last_accent = -FPS
     rapid_index = 0
     edit_slots: list[TimelineSlot] = []
     for i, (slot, scene) in enumerate(zip(slots, blueprint.scenes, strict=True)):
@@ -278,6 +352,19 @@ def build_timeline(
             transition, motion, reveal_frames = _ai_reveal_edit(
                 state, scene.capcut_transition.strip().casefold(), scene.capcut_effect.strip().casefold(), accent, cues,
             )
+        elif standard_direction:
+            accent_gap = round(FPS * (0.85 if profile == "beat_accents" else 1.15))
+            near_drop = main_drop_frame is not None and 0 < main_drop_frame - start < accent_gap
+            use_accent = accent == "main_drop" or (
+                accent != "none" and not near_drop and start - last_accent >= accent_gap
+            )
+            transition, motion = _standard_edit(
+                scene, i, len(slots), energetic=energetic, gentle=gentle, accent=accent, use_accent=use_accent,
+                profile=profile, style=standard_style, palette=palette or (_DIRECTIONAL_HOLDS, _DIRECTIONAL_ACCENTS),
+                previous=edit_slots[-1] if edit_slots else None,
+            )
+            if i and energetic and use_accent:
+                last_accent = start
         elif directed:
             if 0 < i < len(slots) - 1:
                 post_drop = main_drop_frame is not None and start >= main_drop_frame

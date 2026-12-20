@@ -32,6 +32,7 @@ MOTIONS = get_args(Motion)
 FLASH_SECONDS = 0.08
 BEAT_PUMP_SECONDS = 0.25
 BEAT_ACCENT_FRAMES = 8
+STANDARD_EDIT_VERSION = 2
 TRANSITION_FILLS: dict[Transition, tuple[int, int, int]] = {
     "flash": (255, 255, 255),
     "dip_to_black": (0, 0, 0),
@@ -110,6 +111,7 @@ HIT_MOTIONS: dict[Motion, Pose] = {
 }
 QUICK_MOTIONS = frozenset({"beat_pump", "tilt_pulse", "punch_in", "snap_pan", "impact_recoil", *HIT_MOTIONS})
 ACCENT_MOTIONS = frozenset({"snap_pan", "impact_recoil", *HIT_MOTIONS})
+ZOOM_MOTIONS = frozenset({"slow_zoom", "beat_pump", "punch_in", "step_zoom", "detail_push", "hero_dolly"})
 
 EXIT_POSES: dict[Transition, Pose] = {
     "slide_left": Pose(1.01, -1.95), "slide_right": Pose(1.01, 1.95),

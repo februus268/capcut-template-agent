@@ -18,7 +18,7 @@ from src.skills import load_skill
 from src.tools.capcut_ai import CAPCUT_PROMPT_DIRECTIONS, choose_capcut_ai_media, choose_capcut_ai_model
 from src.tools.capcut_learner import load_benchmark_library
 from src.tools.edit_planner import load_edit_observations
-from src.tools.edit_effects import MOTIONS, TRANSITIONS
+from src.tools.edit_effects import MOTIONS, STANDARD_EDIT_VERSION, TRANSITIONS
 from src.tools.llm import (
     ChatClient, CloudflareChat, StructuredOutputError, TextRoutesExhausted, invoke_structured, run_9router_request,
 )
@@ -456,6 +456,8 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
     update: DirectorUpdate = {
         "blueprint": blueprint.with_archetype_pacing(), "copy_archetype": copy_archetype, "directed_effects": True,
     }
+    if not native_ai:
+        update["edit_plan_version"] = STANDARD_EDIT_VERSION
     if ai_media is not None:
         update["capcut_ai_media"] = ai_media
     if ai_model is not None:
