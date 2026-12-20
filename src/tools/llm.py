@@ -92,16 +92,16 @@ def cloudflare_chat_configured() -> bool:
 
 def build_9router_client(*, model: str | None = None, timeout: int = 60, max_retries: int = 1) -> ChatOpenAI:
     load_dotenv(DOTENV_PATH)
-    api_key = os.getenv("OPENAI_API_KEY")
-    base_url = os.getenv("OPENAI_BASE_URL")
+    api_key = os.getenv("API_KEY")
+    base_url = os.getenv("BASE_URL")
     if not (api_key and api_key.strip()) or not (base_url and base_url.strip()):
-        raise ValueError("Set OPENAI_API_KEY and OPENAI_BASE_URL for 9router in .env.")
+        raise ValueError("Set API_KEY and BASE_URL for 9router in .env.")
 
     try:
         return ChatOpenAI(
             api_key=api_key,
             base_url=base_url,
-            model=model or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini"),
+            model=model or os.getenv("MODEL_NAME", "gpt-4o-mini"),
             use_responses_api=False,
             timeout=timeout,
             max_retries=max_retries,
@@ -127,8 +127,8 @@ def run_9router_request(
 ) -> T:
     """Try the configured chat routes in order, with a bounded attempt per route."""
     load_dotenv(DOTENV_PATH)
-    primary = os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini").strip() or "gpt-4o-mini"
-    alternates = [model.strip() for model in os.getenv("OPENAI_FALLBACK_MODELS", "").split(",") if model.strip()]
+    primary = os.getenv("MODEL_NAME", "gpt-4o-mini").strip() or "gpt-4o-mini"
+    alternates = [model.strip() for model in os.getenv("FALLBACK_MODELS", "").split(",") if model.strip()]
     models = list(dict.fromkeys((primary, *alternates)))
     failures: list[str] = []
     if cloudflare := _cloudflare_chat(min(timeout, fallback_timeout or timeout, 60)):
@@ -153,7 +153,7 @@ def run_9router_request(
             if exc.status_code in (401, 403):
                 prefix = f"{' | '.join(failures)}. " if failures else ""
                 raise RuntimeError(f"{prefix}9router {stage} rejected the connection ({reason}). "
-                                   "Check OPENAI_API_KEY.") from None
+                                   "Check API_KEY.") from None
             if exc.status_code < 500 and exc.status_code not in (400, 404, 408, 409, 422, 429):
                 raise RuntimeError(f"9router {stage} failed on {model} ({reason}).") from None
         except APIConnectionError as exc:

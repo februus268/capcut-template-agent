@@ -31,11 +31,11 @@ def _check_9router() -> bool:
     if cloudflare_chat_configured():
         logger.info("Cloudflare Workers AI text route is configured. Provider access will be checked on the first request.")
         return True
-    base_url = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
+    base_url = os.getenv("BASE_URL", "").strip().rstrip("/")
     if not base_url:
-        logger.error("Set OPENAI_BASE_URL in .env and start 9router before running trend mode.")
+        logger.error("Set BASE_URL in .env and start 9router before running trend mode.")
         return False
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    api_key = os.getenv("API_KEY", "").strip()
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     for attempt in range(4):
         try:
@@ -45,7 +45,7 @@ def _check_9router() -> bool:
                 if 200 <= response.status_code < 300:
                     return True
                 if response.status_code in (401, 403):
-                    logger.error("9router rejected the health check. Verify OPENAI_API_KEY in .env.")
+                    logger.error("9router rejected the health check. Verify API_KEY in .env.")
                     return False
                 reason = f"HTTP {response.status_code}"
         except requests.RequestException as exc:
@@ -53,7 +53,7 @@ def _check_9router() -> bool:
         if attempt < 3:
             logger.warning("9router health check failed (%s). Retrying in 10 seconds.", reason)
             time.sleep(10)
-    logger.error("9router is unreachable (%s). Start 9router and check OPENAI_BASE_URL in .env.", reason)
+    logger.error("9router is unreachable (%s). Start 9router and check BASE_URL in .env.", reason)
     return False
 
 

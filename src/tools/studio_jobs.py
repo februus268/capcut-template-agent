@@ -29,8 +29,8 @@ class StudioJob:
 
 def router_available() -> bool:
     load_dotenv(ROOT / ".env")
-    base = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
-    key = os.getenv("OPENAI_API_KEY", "").strip()
+    base = os.getenv("BASE_URL", "").strip().rstrip("/")
+    key = os.getenv("API_KEY", "").strip()
     if not base or not key:
         return False
     try:
@@ -119,7 +119,7 @@ class StudioJobs:
         except Exception as exc:
             with self._lock:
                 error = str(exc)
-                for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "POLLINATIONS_API_KEY", "CLOUDFLARE_API_TOKEN",
+                for name in ("API_KEY", "GEMINI_API_KEY", "POLLINATIONS_API_KEY", "CLOUDFLARE_API_TOKEN",
                              "TELEGRAM_BOT_TOKEN"):
                     if secret := os.getenv(name):
                         error = error.replace(secret, "[ẩn]")

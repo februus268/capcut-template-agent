@@ -99,8 +99,8 @@ def _wrap_hook(text: str, font: ImageFont.FreeTypeFont, tracking: int, max_width
 
 
 def _create_image_client() -> OpenAI | None:
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    base_url = os.getenv("OPENAI_BASE_URL", "").strip()
+    api_key = os.getenv("API_KEY", "").strip()
+    base_url = os.getenv("BASE_URL", "").strip()
     if not api_key or not base_url:
         logger.warning("9router image credentials are missing. Trying configured image fallbacks.")
         return None
@@ -121,7 +121,7 @@ def _fit_background(payload: BytesIO) -> Image.Image:
 
 def _generate_gemini_background(prompt: str, reference: Path | None, *, api_key: str, model: str) -> Image.Image:
     if not re.fullmatch(r"gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*", model):
-        raise ValueError("GEMINI_IMAGE_MODEL must be a Gemini image model ID.")
+        raise ValueError("GEMINI_MODEL must be a Gemini image model ID.")
     parts: list[dict[str, str | dict[str, str]]] = [{"text": prompt}]
     if reference is not None:
         with reference.open("rb") as source:
@@ -689,13 +689,13 @@ def asset_builder_node(state: AgentState) -> AssetBuildUpdate:
         font = (_load_overlay_font(blueprint.archetype)
                 if any(scene.text_hook_vi.strip() for scene in blueprint.scenes) else None)
         load_dotenv(DEFAULT_OUTPUT_DIR.parent / ".env")
-        image_model = os.getenv("OPENAI_IMAGE_MODEL", "").strip() or DEFAULT_9ROUTER_IMAGE_MODEL
+        image_model = os.getenv("IMAGE_MODEL", "").strip() or DEFAULT_9ROUTER_IMAGE_MODEL
         gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-        gemini_model = os.getenv("GEMINI_IMAGE_MODEL", "").strip() or DEFAULT_GEMINI_IMAGE_MODEL
-        gemini_router_model = os.getenv("OPENAI_GEMINI_IMAGE_MODEL", "").strip()
+        gemini_model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_IMAGE_MODEL
+        gemini_router_model = os.getenv("GEMINI_IMAGE_MODEL", "").strip()
         gemini = partial(_generate_gemini_background, api_key=gemini_key, model=gemini_model) if gemini_key else None
         pollinations_key = os.getenv("POLLINATIONS_API_KEY", "").strip()
-        vision_model = os.getenv("OPENAI_VISION_MODEL", "").strip()
+        vision_model = os.getenv("VISION_MODEL", "").strip()
         look = state.get("visual_style") or blueprint.theme
         if full_clip_image_effect:
             look = "A natural reference portrait with an unobstructed face, even light and true skin colors."

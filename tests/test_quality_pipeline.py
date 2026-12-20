@@ -259,7 +259,7 @@ class PublishingTests(unittest.TestCase):
         )
         with (
             patch.object(llm, "build_9router_client", return_value=client),
-            patch.dict("os.environ", {"OPENAI_FALLBACK_MODELS": "", "CLOUDFLARE_CHAT_MODEL": ""}),
+            patch.dict("os.environ", {"FALLBACK_MODELS": "", "CLOUDFLARE_CHAT_MODEL": ""}),
             patch.object(director_agent, "load_benchmark_library",
                          return_value=capcut_learner.BenchmarkLibrary(templates=[benchmark])),
         ):
@@ -411,7 +411,7 @@ class RouterFallbackTests(unittest.TestCase):
         response = Response(503, request=Request("POST", "http://localhost/v1"))
         op = Mock(side_effect=[APIStatusError("offline", response=response, body=None), "ready"])
         with (
-            patch.dict("os.environ", {"OPENAI_MODEL_NAME": "primary", "OPENAI_FALLBACK_MODELS": "primary, alternate",
+            patch.dict("os.environ", {"MODEL_NAME": "primary", "FALLBACK_MODELS": "primary, alternate",
                                       "CLOUDFLARE_CHAT_MODEL": ""}),
             patch.object(llm, "build_9router_client", side_effect=["primary client", "alternate client"]) as clients,
             self.assertLogs(llm.logger, level="INFO"),
