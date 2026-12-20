@@ -31,6 +31,10 @@ class CloudflareChatError(RuntimeError):
     """A Workers AI failure with a diagnostic safe to display in Studio."""
 
 
+class TextRoutesExhausted(RuntimeError):
+    """The configured text providers were tried without a usable reply."""
+
+
 @dataclass(frozen=True)
 class CloudflareChat:
     account_id: str
@@ -180,5 +184,5 @@ def run_9router_request(
             return response
         logger.warning("9router %s via %s failed (%s).", stage, model, reason)
         failures.append(f"{model}: {reason}")
-    raise RuntimeError(f"Text generation for {stage} failed ({'; '.join(failures)}). Check Cloudflare "
-                       "Workers AI or the models configured in 9router.")
+    raise TextRoutesExhausted(f"Text generation for {stage} failed ({'; '.join(failures)}). Check Cloudflare "
+                              "Workers AI or the models configured in 9router.")

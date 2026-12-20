@@ -9,16 +9,19 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from src.agents.critic import BANNED_TERMS
 from src.schemas.state import (
-    TEMPLATE_ARCHETYPES, AgentState, CopyArchetype, DirectorUpdate, SceneBlueprint, TemplateBlueprint,
-    WinningTemplateExample,
+    TEMPLATE_ARCHETYPES, AgentState, BeatSlot, CopyArchetype, DirectorUpdate, SceneBlueprint,
+    TemplateArchetype, TemplateBlueprint, WinningTemplateExample,
 )
 from src.skills import load_skill
 from src.tools.capcut_ai import CAPCUT_PROMPT_DIRECTIONS, choose_capcut_ai_media, choose_capcut_ai_model
 from src.tools.capcut_learner import load_benchmark_library
 from src.tools.edit_planner import load_edit_observations
 from src.tools.edit_effects import MOTIONS, TRANSITIONS
-from src.tools.llm import ChatClient, CloudflareChat, StructuredOutputError, invoke_structured, run_9router_request
+from src.tools.llm import (
+    ChatClient, CloudflareChat, StructuredOutputError, TextRoutesExhausted, invoke_structured, run_9router_request,
+)
 
 logger = logging.getLogger(__name__)
 WINNING_TEMPLATES_PATH = Path(__file__).resolve().parents[2] / "data" / "winning_templates.json"
@@ -230,6 +233,44 @@ def _request_blueprint(
     return seed.model_copy(update={"scenes": scenes})
 
 
+def _beat_sync_blueprint(
+    theme: str, subject: str, visual_style: str, slots: list[BeatSlot],
+    archetype: TemplateArchetype, voice: CopyArchetype,
+) -> TemplateBlueprint:
+    """Build a text-free edit from the saved creative brief and beat plan."""
+    look = {
+        "upbeat": "contrasty daylight, warm highlights and expressive candid movement",
+        "chill": "soft window light, muted warm colors and fine film grain",
+        "slow": "gentle dusk light, muted colors and calm negative space",
+    }[voice]
+    theme_title = " ".join(theme.split())[:54].rstrip()
+    subject = BANNED_TERMS.sub("", subject).strip()[:200].strip() or "an everyday moment"
+    visual_style = BANNED_TERMS.sub("", visual_style).strip()[:200].strip()
+    frames = (
+        ("Toàn cảnh giới thiệu chủ đề", "wide establishing shot with the subject readable at a glance"),
+        ("Cận cảnh một chi tiết đặc trưng", "close-up of a distinctive detail with a softly defocused background"),
+        ("Góc nghiêng tạo chiều sâu", "three-quarter angle with foreground depth and clear subject separation"),
+    )
+    scenes = []
+    for i, slot in enumerate(slots):
+        description, framing = frames[i % len(frames)]
+        if i and i == len(slots) - 1:
+            description, framing = "Toàn cảnh kết với bố cục thoáng", "quiet closing wide shot with clean visual balance"
+        scenes.append(SceneBlueprint(
+            slot_index=slot.index, description=description, text_hook_vi="",
+            capcut_transition="auto", capcut_effect="auto",
+            visual_prompt=(f"Vertical 9:16 candid analog photograph about {subject}. "
+                           f"{framing.capitalize()}. {look.capitalize()}. {visual_style} "
+                           "Keep the color palette consistent. Clean lower center with no lettering or logos."),
+        ))
+    return TemplateBlueprint(
+        theme=theme, archetype=archetype, scenes=scenes,
+        capcut_ai_effect_tip="Giữ các mốc cắt theo nhạc, dùng chuyển cảnh và chuyển động chỉnh được trên timeline.",
+        seo_titles=[f"Ảnh theo nhịp · {theme_title}", f"Photo dump · {theme_title}", f"Mẫu ghép ảnh · {theme_title}"],
+        seo_hashtags=["#CapCut", "#MẫuCapCut", "#GhépẢnh", "#TheoNhịp", "#CapCutViệtNam"],
+    )
+
+
 def director_agent_node(state: AgentState) -> DirectorUpdate:
     """Return a validated blueprint whose scenes map to the input slots."""
     theme = state.get("theme", "").strip()
@@ -394,7 +435,19 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
             )
             return validated_request(client, use_batches, system_prompt + correction)
 
-    blueprint = run_9router_request("blueprint", request, timeout=180, fallback_timeout=75)
+    try:
+        blueprint = run_9router_request("blueprint", request, timeout=180, fallback_timeout=75)
+    except (TextRoutesExhausted, StructuredOutputError):
+        if native_ai or forced_archetype not in ("", "pure_beat_sync", "ai_video_motion", "lyric_vibe"):
+            raise
+        if forced_archetype == "lyric_vibe" and not has_timed_lyrics:
+            raise
+        logger.warning("Text providers could not deliver a valid blueprint. Building a local beat-synced edit with %d slots.", len(slots))
+        blueprint = _beat_sync_blueprint(
+            theme, custom_idea or theme, visual_style, slots,
+            forced_archetype or "pure_beat_sync", copy_archetype,
+        )
+        _validate_blueprint(blueprint, theme, indices, forced_archetype)
     if has_timed_lyrics:
         blueprint = blueprint.model_copy(update={
             "scenes": [scene.model_copy(update={"text_hook_vi": ""}) for scene in blueprint.scenes],

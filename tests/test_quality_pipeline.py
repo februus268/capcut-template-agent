@@ -21,7 +21,7 @@ from openai import APIStatusError
 from PIL import Image
 from pydantic import ValidationError
 
-from src.agents import director_agent, trend_hunter
+from src.agents import critic, director_agent, trend_hunter
 from src.agents.trend_hunter import _trend_score
 from src.graph.workflow import run_workflow
 from src.schemas.state import AgentState, BeatSlot, EditSelection, LyricCue, SceneBlueprint, TemplateBlueprint, TrendTrack
@@ -398,6 +398,43 @@ class CapCutBenchmarkTests(unittest.TestCase):
 
 
 class RouterFallbackTests(unittest.TestCase):
+    def test_four_slot_standard_edit_continues_when_both_text_providers_fail(self):
+        slots = [BeatSlot(index=i, start_time=2.0 * (i - 1), end_time=2.0 * i, duration=2.0)
+                 for i in range(1, 5)]
+        state: AgentState = {"theme": "Sài Gòn sau mưa", "slots": slots, "approved_image_count": 4,
+                             "bpm": 105.0, "visual_style": "Soft dusk light"}
+        unavailable = Response(503, request=Request("POST", "http://localhost/v1/chat/completions"))
+        with (
+            patch.dict("os.environ", {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "test-token",
+                                      "CLOUDFLARE_CHAT_MODEL": llm.DEFAULT_CLOUDFLARE_CHAT_MODEL,
+                                      "MODEL_NAME": "gemini/gemini-2.5-flash", "FALLBACK_MODELS": ""}),
+            patch.object(llm, "load_dotenv"),
+            patch.object(llm, "build_9router_client",
+                         side_effect=APIStatusError("Service unavailable", response=unavailable, body=None)) as gateway,
+            patch.object(llm.requests, "post") as post,
+        ):
+            post.return_value.__enter__.return_value.json.return_value = {
+                "success": True, "result": {"response": {"theme": state["theme"]}},
+            }
+            planned = {**state, **director_agent.director_agent_node(state)}
+            reviewed = critic.critic_node(planned)["blueprint"]
+            self.assertEqual(reviewed.archetype, "pure_beat_sync")
+            self.assertEqual([scene.slot_index for scene in reviewed.scenes], [1, 2, 3, 4])
+            self.assertEqual(len({scene.visual_prompt for scene in reviewed.scenes}), 4)
+            self.assertTrue(all(not scene.text_hook_vi for scene in reviewed.scenes))
+            self.assertEqual((len(reviewed.seo_titles), len(reviewed.seo_hashtags)), (3, 5))
+            timeline = build_timeline(slots, reviewed, "audio.wav", planned)
+            self.assertEqual(timeline.slots[-1].end_frame, 8 * FPS)
+            self.assertEqual(post.call_count, 2)
+            gateway.assert_called_once()
+
+    def test_native_ai_still_requires_a_model_specific_blueprint(self):
+        state: AgentState = {"theme": "Phố", "template_kind": "capcut_ai", "capcut_ai_media": "image",
+                             "slots": [BeatSlot(index=1, start_time=0.0, end_time=12.0, duration=12.0)]}
+        with patch.object(director_agent, "run_9router_request", side_effect=llm.TextRoutesExhausted("Providers failed")):
+            with self.assertRaises(llm.TextRoutesExhausted):
+                director_agent.director_agent_node(state)
+
     def test_cloudflare_blueprint_uses_existing_credentials_and_validates_the_scenes(self):
         scenes = [SceneBlueprint(slot_index=index, description="Ảnh phố", visual_prompt="Rainy Saigon street",
                                  text_hook_vi="", capcut_transition="hard_cut", capcut_effect="none")
