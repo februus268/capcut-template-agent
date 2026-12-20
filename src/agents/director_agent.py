@@ -18,7 +18,7 @@ from src.tools.capcut_ai import CAPCUT_PROMPT_DIRECTIONS, choose_capcut_ai_media
 from src.tools.capcut_learner import load_benchmark_library
 from src.tools.edit_planner import load_edit_observations
 from src.tools.edit_effects import MOTIONS, TRANSITIONS
-from src.tools.llm import ChatClient, StructuredOutputError, invoke_structured, run_9router_request
+from src.tools.llm import ChatClient, CloudflareChat, StructuredOutputError, invoke_structured, run_9router_request
 
 logger = logging.getLogger(__name__)
 WINNING_TEMPLATES_PATH = Path(__file__).resolve().parents[2] / "data" / "winning_templates.json"
@@ -186,15 +186,15 @@ class SceneBatch(BaseModel):
 
 def _validate_blueprint(blueprint: TemplateBlueprint, theme: str, indices: list[int], forced: str) -> None:
     if blueprint.theme != theme:
-        raise StructuredOutputError("9router returned a blueprint for a different theme.")
+        raise StructuredOutputError("The blueprint theme must match the input theme exactly.")
     if [scene.slot_index for scene in blueprint.scenes] != indices:
-        raise StructuredOutputError("9router must return one scene per beat slot in input order.")
+        raise StructuredOutputError("Return one scene per beat slot in input order.")
     if not {"archetype", "capcut_ai_effect_tip"} <= blueprint.model_fields_set:
-        raise StructuredOutputError("9router must return a template archetype and CapCut effect tip.")
+        raise StructuredOutputError("Include the template archetype and CapCut effect tip.")
     if forced and blueprint.archetype != forced:
-        raise StructuredOutputError(f"9router did not use the requested archetype {forced!r}.")
+        raise StructuredOutputError(f"The template archetype must be {forced!r}.")
     if len(blueprint.seo_titles) != 3 or len(blueprint.seo_hashtags) != 5:
-        raise StructuredOutputError("9router must return three SEO titles and five SEO hashtags.")
+        raise StructuredOutputError("Return three SEO titles and five SEO hashtags.")
 
 
 def _request_blueprint(
@@ -225,7 +225,7 @@ def _request_blueprint(
              "opening_scene": seed.scenes[0].model_dump(), "previous_scene": scenes[-1].model_dump()},
         ))
         if [scene.slot_index for scene in segment.scenes] != [slot["index"] for slot in batch_slots]:
-            raise StructuredOutputError("9router must return one scene per beat slot in input order.")
+            raise StructuredOutputError("Return one scene per beat slot in input order.")
         scenes.extend(segment.scenes)
     return seed.model_copy(update={"scenes": scenes})
 
@@ -370,10 +370,29 @@ def director_agent_node(state: AgentState) -> DirectorUpdate:
         )
     logger.info("Requesting a blueprint for %d beat slots", len(slots))
 
-    def request(client: ChatClient, use_batches: bool) -> TemplateBlueprint:
-        blueprint = _request_blueprint(client, use_batches, system_prompt, brief_data)
-        _validate_blueprint(blueprint, theme, [slot.index for slot in slots], forced_archetype)
+    indices = [slot.index for slot in slots]
+
+    def validated_request(client: ChatClient, use_batches: bool, prompt: str) -> TemplateBlueprint:
+        blueprint = _request_blueprint(client, use_batches, prompt, brief_data)
+        _validate_blueprint(blueprint, theme, indices, forced_archetype)
         return blueprint
+
+    def request(client: ChatClient, use_batches: bool) -> TemplateBlueprint:
+        try:
+            return validated_request(client, use_batches, system_prompt)
+        except StructuredOutputError as exc:
+            if not isinstance(client, CloudflareChat):
+                raise
+            logger.info("Retrying the Cloudflare blueprint once after validation failed: %s", exc)
+            correction = (
+                "\n\nReturn a single valid blueprint JSON object. Copy theme exactly from the input. "
+                "Return exactly one scene per requested slot, using the original integer slot indices. "
+                "Include archetype, capcut_ai_effect_tip, exactly three distinct seo_titles, and "
+                "exactly five distinct seo_hashtags with no spaces. Every scene needs all six fields. "
+                "Use an empty string for text_hook_vi when an overlay is not needed. "
+                f"Validation feedback from the first attempt: {exc}"
+            )
+            return validated_request(client, use_batches, system_prompt + correction)
 
     blueprint = run_9router_request("blueprint", request, timeout=180, fallback_timeout=75)
     if has_timed_lyrics:

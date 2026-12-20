@@ -423,10 +423,55 @@ class RouterFallbackTests(unittest.TestCase):
             self.assertEqual(llm.run_9router_request("blueprint", request), expected)
             post.assert_called_once()
             self.assertTrue(post.call_args.args[0].endswith("/ai/run/" + llm.DEFAULT_CLOUDFLARE_CHAT_MODEL))
-            self.assertEqual(post.call_args.kwargs["json"]["response_format"], {"type": "json_object"})
+            self.assertEqual(post.call_args.kwargs["json"]["response_format"],
+                             {"type": "json_schema", "json_schema": TemplateBlueprint.model_json_schema()})
             self.assertEqual(post.call_args.kwargs["json"]["messages"][1]["role"], "user")
             self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer test-token")
             router.assert_not_called()
+
+    def test_cloudflare_retries_a_four_slot_blueprint_after_validation_error(self):
+        scenes = [SceneBlueprint(slot_index=index, description="Ảnh phố", visual_prompt="Rainy Saigon street",
+                                 text_hook_vi="", capcut_transition="hard_cut", capcut_effect="none")
+                  for index in range(1, 5)]
+        expected = TemplateBlueprint(theme="Phố", archetype="pure_beat_sync", capcut_ai_effect_tip="Cắt theo nhịp.",
+                                     seo_titles=SEO_TITLES, seo_hashtags=SEO_TAGS, scenes=scenes)
+        slots = [BeatSlot(index=index, start_time=float(index - 1), end_time=float(index), duration=1.0)
+                 for index in range(1, 5)]
+        with (
+            patch.dict("os.environ", {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "test-token",
+                                      "CLOUDFLARE_CHAT_MODEL": llm.DEFAULT_CLOUDFLARE_CHAT_MODEL}),
+            patch.object(llm, "load_dotenv"),
+            patch.object(llm, "build_9router_client") as router,
+            patch.object(llm.requests, "post") as post,
+        ):
+            response = post.return_value.__enter__.return_value
+            response.json.side_effect = [
+                {"success": True, "result": {"response": expected.model_dump(exclude={"seo_hashtags"})}},
+                {"success": True, "result": {"response": expected.model_dump()}},
+            ]
+            result = director_agent.director_agent_node({"theme": "Phố", "slots": slots,
+                                                         "forced_archetype": "pure_beat_sync"})
+            self.assertEqual(result["blueprint"], expected)
+            self.assertEqual(post.call_count, 2)
+            self.assertIn("Validation feedback from the first attempt", post.call_args.kwargs["json"]["messages"][0]["content"])
+            router.assert_not_called()
+
+    def test_cloudflare_retries_in_json_object_mode_if_schema_is_rejected(self):
+        client = llm.CloudflareChat("a" * 32, llm.DEFAULT_CLOUDFLARE_CHAT_MODEL, 15, "test-token")
+        scene = SceneBlueprint(slot_index=1, description="Ảnh phố", visual_prompt="Rainy Saigon street",
+                               text_hook_vi="", capcut_transition="hard_cut", capcut_effect="none")
+        expected = director_agent.SceneBatch(scenes=[scene])
+        with patch.object(llm.requests, "post") as post:
+            post.side_effect = [first := Mock(), second := Mock()]
+            first.__enter__ = Mock(return_value=Mock(ok=False, status_code=422))
+            first.__exit__ = Mock(return_value=False)
+            second.__enter__ = Mock(return_value=Mock(ok=True, status_code=200))
+            second.__exit__ = Mock(return_value=False)
+            second.__enter__.return_value.json.return_value = {"success": True, "result": {"response": expected.model_dump()}}
+            result = client.invoke_structured(director_agent.SceneBatch, [("human", "Plan one scene.")])
+            self.assertEqual(result, expected)
+            self.assertEqual([call.kwargs["json"]["response_format"]["type"] for call in post.call_args_list],
+                             ["json_schema", "json_object"])
 
     def test_cloudflare_invalid_output_or_rate_limit_falls_back_to_9router(self):
         expected = object()

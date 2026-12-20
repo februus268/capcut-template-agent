@@ -39,9 +39,13 @@ class CloudflareChat:
     token: str = field(repr=False)
 
     def invoke_structured(self, schema: type[Model], messages: list[tuple[str, str]]) -> Model:
+        json_schema = schema.model_json_schema()
         output_instruction = "Return one JSON object matching this schema exactly:\n" + json.dumps(
-            schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"),
+            json_schema, ensure_ascii=False, separators=(",", ":"),
         )
+        formats = [{"type": "json_object"}]
+        if self.model == DEFAULT_CLOUDFLARE_CHAT_MODEL:
+            formats.insert(0, {"type": "json_schema", "json_schema": json_schema})
         roles = {"human": "user", "ai": "assistant"}
         payload = [{"role": roles.get(role, role), "content": content} for role, content in messages]
         if payload and payload[0]["role"] == "system":
@@ -49,16 +53,21 @@ class CloudflareChat:
         else:
             payload.insert(0, {"role": "system", "content": output_instruction})
         try:
-            with requests.post(
-                f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/ai/run/{self.model}",
-                headers={"Authorization": f"Bearer {self.token}"},
-                json={"messages": payload, "response_format": {"type": "json_object"},
-                      "stream": False, "max_tokens": 4096},
-                timeout=(5, self.timeout), allow_redirects=False,
-            ) as response:
-                if not response.ok:
-                    raise CloudflareChatError(f"HTTP {response.status_code}")
-                body = response.json()
+            for response_format in formats:
+                with requests.post(
+                    f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/ai/run/{self.model}",
+                    headers={"Authorization": f"Bearer {self.token}"},
+                    json={"messages": payload, "response_format": response_format,
+                          "stream": False, "max_tokens": 4096},
+                    timeout=(5, self.timeout), allow_redirects=False,
+                ) as response:
+                    if response_format["type"] == "json_schema" and response.status_code in {400, 422}:
+                        logger.info("Cloudflare rejected schema mode for %s. Trying JSON object mode.", schema.__name__)
+                        continue
+                    if not response.ok:
+                        raise CloudflareChatError(f"HTTP {response.status_code}")
+                    body = response.json()
+                    break
         except requests.RequestException as exc:
             raise CloudflareChatError(type(exc).__name__) from None
         except ValueError:
@@ -70,8 +79,11 @@ class CloudflareChat:
             raise StructuredOutputError(f"Cloudflare Workers AI returned no structured {schema.__name__}.")
         try:
             return schema.model_validate_json(content if isinstance(content, str) else json.dumps(content))
-        except ValidationError:
-            raise StructuredOutputError(f"Cloudflare Workers AI returned invalid {schema.__name__}.") from None
+        except ValidationError as exc:
+            reasons = ", ".join(dict.fromkeys(error["type"] for error in exc.errors(
+                include_input=False, include_context=False, include_url=False,
+            )))
+            raise StructuredOutputError(f"Cloudflare returned invalid {schema.__name__}: {reasons}.") from None
 
 
 ChatClient = ChatOpenAI | CloudflareChat
@@ -137,7 +149,7 @@ def run_9router_request(
         except (CloudflareChatError, StructuredOutputError) as exc:
             reason = str(exc) if isinstance(exc, CloudflareChatError) else "invalid structured output"
             failures.append(f"Cloudflare {cloudflare.model}: {reason}")
-            logger.warning("Cloudflare %s via %s failed (%s). Trying 9router.", stage, cloudflare.model, reason)
+            logger.warning("Cloudflare %s via %s failed (%s): %s. Trying 9router.", stage, cloudflare.model, reason, exc)
         else:
             logger.info("Cloudflare %s completed using %s.", stage, cloudflare.model)
             return result
