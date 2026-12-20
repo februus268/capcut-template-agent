@@ -101,7 +101,7 @@ flowchart LR
     Render --> Delivery["ZIP and Telegram"]
 ```
 
-The trend hunter seeds YouTube searches from TikTok Creative Center. If YouTube requires sign-in or yields no usable music, automatic discovery tries public SoundCloud recordings. Timed lyrics and explicit song requests still require the selected recording. The Director uses CapCut benchmarks and local examples in `data/winning_templates.json`. The approved edit is saved in `timeline.json` for the render, CapCut draft, and exports.
+The trend hunter seeds YouTube searches from TikTok Creative Center. If YouTube requires sign-in or yields no usable music, automatic discovery checks public TikTok music hashtags for eligible videos. Timed lyrics and explicit song requests still require the selected recording. The Director uses CapCut benchmarks and local examples in `data/winning_templates.json`. The approved edit is saved in `timeline.json` for the render, CapCut draft, and exports.
 
 | Path | Purpose |
 | --- | --- |

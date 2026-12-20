@@ -1,7 +1,8 @@
 """Read the public Vietnam music chart in an anonymous Playwright session."""
 
 import logging
-from urllib.parse import urlsplit
+import re
+from urllib.parse import urljoin, urlsplit
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeout
 
@@ -13,6 +14,9 @@ MUSIC_URL = (
 )
 SONG_TITLES = 'a[href*="/music/"], [class*="songName"], [class*="musicTitle"], [data-e2e="music-title"]'
 MAX_TRENDING_SONGS = 3
+VIDEO_PATH = re.compile(r"/@[\w.-]+/video/(?P<id>[0-9]{12,30})/?")
+VIDEO_LINKS = 'a[href*="/video/"]'
+MAX_VIDEO_CANDIDATES = 12
 
 
 def read_creative_center_songs(page: Page) -> list[str]:
@@ -33,3 +37,27 @@ def read_creative_center_songs(page: Page) -> list[str]:
         return []
     songs = [" ".join(title.split()) for title in titles.all_inner_texts()]
     return list(dict.fromkeys(song for song in songs if 2 <= len(song) <= 100))[:MAX_TRENDING_SONGS]
+
+
+def read_public_tiktok_videos(page: Page, tags: tuple[str, ...]) -> list[str]:
+    """Collect individual video links exposed on public music hashtag pages."""
+    candidates: dict[str, str] = {}
+    for tag in tags:
+        try:
+            response = page.goto(f"https://www.tiktok.com/tag/{tag}", wait_until="domcontentloaded", timeout=8500)
+            if response is not None and response.status >= 400:
+                logger.info("TikTok #%s returned HTTP %d.", tag, response.status)
+                continue
+            links = page.locator(VIDEO_LINKS)
+            links.first.wait_for(state="attached", timeout=3500)
+        except PlaywrightTimeout:
+            logger.info("TikTok #%s did not expose public videos.", tag)
+            continue
+        for href in links.evaluate_all("(links) => links.map((link) => link.href)"):
+            parsed = urlsplit(urljoin(page.url, href))
+            match = VIDEO_PATH.fullmatch(parsed.path)
+            if parsed.netloc in ("www.tiktok.com", "tiktok.com") and match:
+                candidates.setdefault(match["id"], f"https://www.tiktok.com{parsed.path.rstrip('/')}")
+                if len(candidates) >= MAX_VIDEO_CANDIDATES:
+                    return list(candidates.values())
+    return list(candidates.values())

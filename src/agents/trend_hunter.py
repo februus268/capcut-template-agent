@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import chain
@@ -20,13 +20,13 @@ from urllib.parse import urlsplit
 import soundfile
 from dotenv import load_dotenv
 from imageio_ffmpeg import get_ffmpeg_exe
-from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Error as PlaywrightError, Page
 from playwright.sync_api import sync_playwright
 from pydantic import ValidationError
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, match_filter_func
 
-from src.agents.tiktok_discovery import CREATIVE_CENTER, read_creative_center_songs
+from src.agents.tiktok_discovery import CREATIVE_CENTER, VIDEO_PATH, read_creative_center_songs, read_public_tiktok_videos
 from src.schemas.state import AgentState, LyricCue, TrendCreative, TrendHunterUpdate, TrendTrack
 from src.tools.audio_excerpt import (
     MAX_SOURCE_SECONDS, MIN_SOURCE_SECONDS, excerpts_match, fingerprint_excerpt, has_disruptive_audio_gaps,
@@ -98,13 +98,7 @@ SINGLE_VIDEO_OPTIONS = {
 }
 MEDIA_ERRORS = (DownloadError, OSError, subprocess.SubprocessError, RuntimeError)
 YOUTUBE_FALLBACK = "YouTube Fallback"
-SOUNDCLOUD_FALLBACK = "SoundCloud Fallback"
-SOUNDCLOUD_TOPICS = (
-    "nhạc chuông tiktok remix 30 giây",
-    "tiktok remix short intro",
-    "nhạc ghép ảnh capcut 30s",
-    "nhạc chuông remix",
-)
+TIKTOK_FALLBACK = "TikTok Fallback"
 
 
 class TrendUnavailable(LocalizedError):
@@ -440,10 +434,9 @@ def _download_audio(url: str, ffmpeg: str, *, short_trend: bool = False) -> tupl
         max_duration = MAX_TREND_SECONDS if short_trend else MAX_SOURCE_SECONDS
         match_filter = (_automatic_download_filter if short_trend else
                         match_filter_func(f"!is_live & duration >= {MIN_TREND_SECONDS} & duration <= {max_duration}"))
-        soundcloud = urlsplit(url).hostname == "soundcloud.com"
         options = {
             **SINGLE_VIDEO_OPTIONS,
-            "format": "bestaudio[format_id!*=preview]/best[format_id!*=preview]" if soundcloud else "bestaudio/best",
+            "format": "bestaudio/best",
             "match_filter": match_filter,
             "outtmpl": str(staging / "source.%(ext)s"),
         }
@@ -483,14 +476,13 @@ def _trend_signals(url: str, track: TrendTrack, downloaded_info: dict[str, Any])
         "getcomments": True,
         "extractor_args": {"youtube": {"comment_sort": ["top"], "max_comments": ["10", "10", "0"]}},
     }
-    if urlsplit(url).hostname != "soundcloud.com":
-        try:
-            with YoutubeDL(options) as youtube:
-                detail = youtube.extract_info(url, download=False)
-                if detail:
-                    info = {**info, **{key: value for key, value in detail.items() if value is not None}}
-        except (DownloadError, OSError) as exc:
-            logger.warning("Could not fetch comments for %s (%s)", track.video_id, type(exc).__name__)
+    try:
+        with YoutubeDL(options) as youtube:
+            detail = youtube.extract_info(url, download=False)
+            if detail:
+                info = {**info, **{key: value for key, value in detail.items() if value is not None}}
+    except (DownloadError, OSError) as exc:
+        logger.warning("Could not fetch comments for %s (%s)", track.video_id, type(exc).__name__)
 
     description = info.get("description") or ""
     tags = [tag[:80] for tag in _tags(info)]
@@ -535,8 +527,7 @@ def _track_from_info(info: dict[str, Any]) -> TrendTrack:
     )
 
 
-def hunt_tiktok_vietnam_trends() -> list[str]:
-    """Collect song titles from the public Vietnam chart in a fresh browser."""
+def _read_tiktok_pages(reader: Callable[[Page], list[str]]) -> list[str]:
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, timeout=12000)
@@ -550,7 +541,7 @@ def hunt_tiktok_vietnam_trends() -> list[str]:
                         f"(KHTML, like Gecko) Chrome/{chromium_major}.0.0.0 Safari/537.36"
                     ),
                 )
-                return read_creative_center_songs(page)
+                return reader(page)
             finally:
                 browser.close()
     except PlaywrightError as exc:
@@ -559,6 +550,11 @@ def hunt_tiktok_vietnam_trends() -> list[str]:
         else:
             logger.warning("TikTok Playwright discovery is unavailable (%s).", type(exc).__name__)
     return []
+
+
+def hunt_tiktok_vietnam_trends() -> list[str]:
+    """Collect song titles from the public Vietnam chart in a fresh browser."""
+    return _read_tiktok_pages(read_creative_center_songs)
 
 
 def _find_youtube_trend(
@@ -677,76 +673,61 @@ def _find_youtube_trend(
     )
 
 
-def _find_soundcloud_trend(
-    used: set[str], ffmpeg: str, songs: list[str], archetype: str, *, prefer_short: bool,
+def _find_tiktok_trend(
+    used: set[str], ffmpeg: str, archetype: str, *, prefer_short: bool,
 ) -> DiscoveredTrend:
-    """Try public, complete recordings when anonymous YouTube discovery fails."""
+    """Try public TikTok clips while keeping the same music and duration checks."""
+    tags = ("nhacchill", "nhactamtrang", "nhactrend") if archetype == "lyric_vibe" else (
+        "nhactrend", "nhacremix", "nhaccapcut",
+    )
+    urls = _read_tiktok_pages(lambda page: read_public_tiktok_videos(page, tags))
     max_duration = MAX_STANDARD_TREND_SECONDS if prefer_short else MAX_TREND_SECONDS
     preferred_min, preferred_max = PREFERRED_STANDARD_SECONDS
-    seen = set(used)
-    fingerprints = _audio_history()
+    ranked: list[tuple[bool, float, TrendTrack, str]] = []
     now = datetime.now(UTC)
-    deferred: list[tuple[TrendTrack, str, str]] = []
-
-    def candidates() -> Iterator[tuple[TrendTrack, str, str]]:
-        topics = [*(f"{song} remix tiktok" for song in songs), *SOUNDCLOUD_TOPICS]
-        with YoutubeDL({**YTDLP_OPTIONS, "extract_flat": "in_playlist", "skip_download": True}) as search:
-            for topic in topics:
-                try:
-                    result = search.extract_info(f"scsearch30:{topic}", download=False)
-                    entries = list((result or {}).get("entries") or ())
-                except (DownloadError, OSError) as exc:
-                    logger.warning("SoundCloud search failed for %r (%s).", topic, type(exc).__name__)
+    if urls:
+        with YoutubeDL({**SINGLE_VIDEO_OPTIONS, "skip_download": True}) as videos:
+            for url in urls:
+                match = VIDEO_PATH.fullmatch(urlsplit(url).path)
+                if not match or match["id"] in used:
                     continue
-                ranked: list[tuple[float, TrendTrack, str]] = []
-                for entry in entries:
-                    if not isinstance(entry, dict):
+                try:
+                    info = videos.extract_info(url, download=False)
+                    if not info or info.get("id") != match["id"] or _music_rejection(info) or info.get("is_live"):
                         continue
-                    track_id = entry.get("id")
-                    url = entry.get("webpage_url") or entry.get("url")
-                    duration = entry.get("duration")
-                    if (not isinstance(track_id, str) or not re.fullmatch(r"[0-9]{1,30}", track_id)
-                            or not isinstance(url, str) or not url.startswith("https://soundcloud.com/")
-                            or not isinstance(duration, (int, float)) or not MIN_TREND_SECONDS <= duration <= max_duration
-                            or f"soundcloud:{track_id}" in seen or _non_music_rejection(entry)):
+                    duration = info.get("duration")
+                    if not isinstance(duration, (int, float)) or not MIN_TREND_SECONDS <= duration <= max_duration:
                         continue
-                    try:
-                        track = _track_from_info({**entry, "id": f"soundcloud:{track_id}"})
-                    except (AttributeError, ValidationError):
-                        continue
-                    seen.add(track.video_id)
-                    ranked.append((_trend_score(track, topic=topic, now=now, archetype=archetype, tags=_tags(entry)), track, url))
-                logger.info("SoundCloud search for %r: %d results, %d candidates.", topic, len(entries), len(ranked))
-                for _, track, url in sorted(ranked, key=lambda item: (-item[0], item[1].video_id)):
-                    if prefer_short and not preferred_min <= (track.duration or 0) <= preferred_max:
-                        deferred.append((track, url, topic))
-                    else:
-                        yield track, url, topic
-
-    for track, url, topic in chain(candidates(), deferred):
+                    track = _track_from_info(info)
+                except (*MEDIA_ERRORS, ValueError) as exc:
+                    logger.info("Could not inspect TikTok video %s (%s).", match["id"], type(exc).__name__)
+                    continue
+                preferred = not prefer_short or preferred_min <= duration <= preferred_max
+                score = _trend_score(track, topic="", now=now, archetype=archetype, tags=_tags(info))
+                ranked.append((preferred, score, track, url))
+    logger.info("TikTok discovery found %d public video links and %d eligible clips.", len(urls), len(ranked))
+    fingerprints = _audio_history() if ranked else {}
+    for _, _, track, url in sorted(ranked, key=lambda item: (-item[0], -item[1], item[2].video_id)):
         try:
             audio_path, info = _download_audio(url, ffmpeg, short_trend=True)
-            if f"soundcloud:{info.get('id')}" != track.video_id:
+            if info.get("id") != track.video_id:
                 continue
             duration = soundfile.info(audio_path).duration
             if not MIN_TREND_SECONDS <= duration <= max_duration or duration + 1 < info["duration"]:
-                logger.info("Skipped %s because the recording is incomplete or outside the duration limit.", track.video_id)
                 continue
             if has_disruptive_audio_gaps(audio_path):
-                logger.info("Skipped %s because its recording has sustained gaps.", track.video_id)
                 continue
             fingerprint = fingerprint_excerpt(audio_path)
         except (*MEDIA_ERRORS, ValueError) as exc:
-            logger.warning("Could not download or inspect %s (%s).", track.video_id, type(exc).__name__)
+            logger.info("Could not download or inspect TikTok audio %s (%s).", track.video_id, type(exc).__name__)
             continue
         if any(excerpts_match(fingerprint, known) for known in fingerprints.values()):
-            logger.info("Skipped %s because its audio matches a delivered recording.", track.video_id)
             continue
-        return DiscoveredTrend(SOUNDCLOUD_FALLBACK, url, track.model_copy(update={"duration": duration}),
-                               audio_path, info, topic=topic, fingerprint=tuple(fingerprint))
+        return DiscoveredTrend(TIKTOK_FALLBACK, url, track.model_copy(update={"duration": duration}),
+                               audio_path, info, fingerprint=tuple(fingerprint))
     raise TrendUnavailable(
-        f"SoundCloud không cung cấp bản nhạc chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây.",
-        f"No unused SoundCloud recording passed the {MIN_TREND_SECONDS}–{max_duration} second filters.",
+        f"TikTok không có bản nhạc công khai chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây.",
+        f"No unused public TikTok recording passed the {MIN_TREND_SECONDS}–{max_duration} second filters.",
     )
 
 
@@ -764,9 +745,9 @@ def _find_trend(
     except TrendUnavailable as youtube_error:
         if song_name or require_lyrics:
             raise
-        logger.info("%s Đang tự tìm bản nhạc công khai trên SoundCloud.", youtube_error)
+        logger.info("%s Đang tự tìm bản nhạc công khai trên TikTok.", youtube_error)
         try:
-            trend = _find_soundcloud_trend(used, ffmpeg, songs, archetype, prefer_short=prefer_short)
+            trend = _find_tiktok_trend(used, ffmpeg, archetype, prefer_short=prefer_short)
         except TrendUnavailable as fallback_error:
             raise TrendUnavailable(
                 f"{youtube_error} {fallback_error}",
