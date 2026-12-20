@@ -116,11 +116,11 @@ class WinningTemplateExample(BaseModel):
 
 
 class TrendTrack(BaseModel):
-    """Metadata for a selected YouTube or TikTok video."""
+    """Metadata for a selected video or audio track."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
-    video_id: Annotated[str, Field(pattern=r"^(?:[A-Za-z0-9_-]{11}|[0-9]{12,30})$")]
+    video_id: Annotated[str, Field(pattern=r"^(?:[A-Za-z0-9_-]{11}|[0-9]{12,30}|soundcloud:[0-9]{1,30})$")]
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     view_count: Annotated[int, Field(ge=0)]
     duration: Annotated[float, Field(gt=0)] | None

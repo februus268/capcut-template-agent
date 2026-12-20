@@ -5,6 +5,7 @@ import logging
 import re
 import shutil
 import subprocess
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -96,6 +97,26 @@ SINGLE_VIDEO_OPTIONS = {
 }
 MEDIA_ERRORS = (DownloadError, OSError, subprocess.SubprocessError, RuntimeError)
 YOUTUBE_FALLBACK = "YouTube Fallback"
+SOUNDCLOUD_FALLBACK = "SoundCloud Fallback"
+SOUNDCLOUD_TOPICS = (
+    "nhạc chuông tiktok remix 30 giây",
+    "tiktok remix short intro",
+    "nhạc ghép ảnh capcut 30s",
+    "nhạc chuông remix",
+)
+
+
+class TrendUnavailable(RuntimeError):
+    """The current source had no usable public recording."""
+
+
+class YouTubeAccessBlocked(TrendUnavailable):
+    """YouTube asked the anonymous session to sign in."""
+
+
+def _youtube_requires_login(error: DownloadError) -> bool:
+    message = str(error).casefold().replace("’", "'")
+    return "sign in to confirm" in message or "confirm you're not a bot" in message
 
 
 def _keyword_text(text: str) -> str:
@@ -319,39 +340,58 @@ def _search_tracks(
         max_duration = MAX_SOURCE_SECONDS
     requested = _keyword_text(song_name)
     now = datetime.now(UTC)
+    skipped: Counter[str] = Counter()
+    consecutive_login_blocks = 0
     with YoutubeDL(options) as youtube:
         result = youtube.extract_info(f"ytsearch{limit}:{topic}", download=False)
-        for entry in (result or {}).get("entries") or ():
+        entries = list((result or {}).get("entries") or ())
+        for entry in entries:
             if not isinstance(entry, dict):
+                skipped["invalid metadata"] += 1
                 continue
             video_id = entry.get("id")
             if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                skipped["invalid ID"] += 1
                 continue
             if video_id in seen:
+                skipped["used or seen"] += 1
                 continue
             seen.add(video_id)
 
             duration = entry.get("duration")
             if isinstance(duration, (int, float)) and not MIN_TREND_SECONDS <= duration <= max_duration:
+                skipped["duration"] += 1
                 continue
             if rejection := _non_music_rejection(entry):
                 logger.debug("Skipped %s from search results: %s.", video_id, rejection)
+                skipped["content"] += 1
                 continue
             try:
                 detail = youtube.extract_info(_video_url(video_id), download=False)
-            except DownloadError:
-                logger.warning("Could not load complete metadata for %s", video_id)
+            except DownloadError as exc:
+                if _youtube_requires_login(exc):
+                    skipped["metadata requires login"] += 1
+                    consecutive_login_blocks += 1
+                    if consecutive_login_blocks >= 2 and not ranked:
+                        raise YouTubeAccessBlocked("YouTube yêu cầu đăng nhập khi đọc metadata của nhiều video.") from None
+                else:
+                    skipped["metadata request failed"] += 1
+                    consecutive_login_blocks = 0
                 continue
+            consecutive_login_blocks = 0
             if not isinstance(detail, dict) or detail.get("id") != video_id:
+                skipped["invalid detailed metadata"] += 1
                 continue
             fields = {key: value for key, value in detail.items() if value is not None}
             entry = {**entry, **fields}
             title = _keyword_text(entry.get("title") or "")
             if song_name and (f" {requested} " not in f" {title} " or "karaoke" in title.split()):
+                skipped["song title mismatch"] += 1
                 continue
             rejection = _non_music_rejection(entry) if song_name else _music_rejection(entry)
             if rejection:
                 logger.debug("Skipped %s before download: %s.", video_id, rejection)
+                skipped["content"] += 1
                 continue
             try:
                 track = TrendTrack(
@@ -362,12 +402,17 @@ def _search_tracks(
                     upload_date=entry.get("upload_date"),
                 )
             except ValidationError:
+                skipped["invalid detailed metadata"] += 1
                 continue
             if track.duration is not None and MIN_TREND_SECONDS <= track.duration <= max_duration:
                 score = _trend_score(track, topic=topic, now=now, archetype=archetype, tags=_tags(entry))
                 if song_name and re.search(r"\bofficial (?:mv|music video|audio|lyric video)\b", title):
                     score += 100
                 ranked.append((score, track))
+            else:
+                skipped["duration"] += 1
+    logger.info("YouTube search for %r: %d results, %d eligible, excluded %s.",
+                topic, len(entries), len(ranked), dict(skipped))
     ranked.sort(key=lambda entry: (-entry[0], entry[1].video_id))
     return [track for _, track in ranked]
 
@@ -391,9 +436,10 @@ def _download_audio(url: str, ffmpeg: str, *, short_trend: bool = False) -> tupl
         max_duration = MAX_TREND_SECONDS if short_trend else MAX_SOURCE_SECONDS
         match_filter = (_automatic_download_filter if short_trend else
                         match_filter_func(f"!is_live & duration >= {MIN_TREND_SECONDS} & duration <= {max_duration}"))
+        soundcloud = urlsplit(url).hostname == "soundcloud.com"
         options = {
             **SINGLE_VIDEO_OPTIONS,
-            "format": "bestaudio/best",
+            "format": "bestaudio[format_id!*=preview]/best[format_id!*=preview]" if soundcloud else "bestaudio/best",
             "match_filter": match_filter,
             "outtmpl": str(staging / "source.%(ext)s"),
         }
@@ -433,13 +479,14 @@ def _trend_signals(url: str, track: TrendTrack, downloaded_info: dict[str, Any])
         "getcomments": True,
         "extractor_args": {"youtube": {"comment_sort": ["top"], "max_comments": ["10", "10", "0"]}},
     }
-    try:
-        with YoutubeDL(options) as youtube:
-            detail = youtube.extract_info(url, download=False)
-            if detail:
-                info = {**info, **{key: value for key, value in detail.items() if value is not None}}
-    except (DownloadError, OSError) as exc:
-        logger.warning("Could not fetch comments for %s (%s)", track.video_id, type(exc).__name__)
+    if urlsplit(url).hostname != "soundcloud.com":
+        try:
+            with YoutubeDL(options) as youtube:
+                detail = youtube.extract_info(url, download=False)
+                if detail:
+                    info = {**info, **{key: value for key, value in detail.items() if value is not None}}
+        except (DownloadError, OSError) as exc:
+            logger.warning("Could not fetch comments for %s (%s)", track.video_id, type(exc).__name__)
 
     description = info.get("description") or ""
     tags = [tag[:80] for tag in _tags(info)]
@@ -541,6 +588,7 @@ def _find_youtube_trend(
     seen = set() if song_name else set(used)
     fingerprints = {} if song_name else _audio_history()
     deferred: list[tuple[TrendTrack, str, str, bool]] = []
+    outcomes: Counter[str] = Counter()
 
     def primary_candidates() -> Iterator[tuple[TrendTrack, str, str, bool]]:
         for topic, source, limit in searches:
@@ -548,8 +596,12 @@ def _find_youtube_trend(
                 candidates = _search_tracks(topic, limit, seen, ffmpeg, archetype,
                                             song_name=song_name, max_duration=max_duration)
             except DownloadError as exc:
+                if _youtube_requires_login(exc):
+                    raise YouTubeAccessBlocked("YouTube yêu cầu đăng nhập khi tìm video.") from None
+                outcomes["search failures"] += 1
                 logger.warning("YouTube search failed for %r (%s).", topic, type(exc).__name__)
                 continue
+            outcomes["eligible results"] += len(candidates)
             logger.info("%s found %d clean, eligible unused clips for %r.", source, len(candidates), topic)
             for track in candidates:
                 if prefer_short and not preferred_min <= (track.duration or 0) <= preferred_max:
@@ -560,6 +612,7 @@ def _find_youtube_trend(
     for track, topic, source, preferred_only in chain(primary_candidates(), deferred):
         url = _video_url(track.video_id)
         try:
+            outcomes["download attempts"] += 1
             audio_path, info = _download_audio(url, ffmpeg, short_trend=not song_name)
             if info.get("id") != track.video_id:
                 logger.warning("YouTube returned a different video for %s.", track.video_id)
@@ -580,7 +633,14 @@ def _find_youtube_trend(
             if require_lyrics and not captions:
                 logger.info("Skipped %s because Vietnamese timed captions were unavailable.", track.video_id)
                 continue
+        except DownloadError as exc:
+            if _youtube_requires_login(exc):
+                raise YouTubeAccessBlocked("YouTube yêu cầu đăng nhập khi tải nhạc.") from None
+            outcomes["download failures"] += 1
+            logger.warning("Could not download the audio for %s (%s).", track.video_id, type(exc).__name__)
+            continue
         except (*MEDIA_ERRORS, ValueError) as exc:
+            outcomes["download or audio inspection failures"] += 1
             logger.warning("Could not extract or inspect audio for %s (%s).", track.video_id, type(exc).__name__)
             continue
         if any(excerpts_match(fingerprint, known) for known in fingerprints.values()):
@@ -591,13 +651,85 @@ def _find_youtube_trend(
                         preferred_min, preferred_max, duration)
         return DiscoveredTrend(source, url, track, audio_path, info, topic=topic,
                                fingerprint=tuple(fingerprint), lyric_cues=tuple(captions))
+    logger.info("YouTube discovery ended without a selected track: %s.", dict(outcomes))
     if require_lyrics:
         subject = f" cho «{song_name}»" if song_name else ""
-        raise RuntimeError(f"Chưa tìm được video có lời tiếng Việt kèm mốc thời gian{subject}. "
-                           "Thử dán link của một bản có phụ đề hoặc kèm tệp LRC/SRT của đúng bản nhạc.")
-    raise RuntimeError(
-        f"No downloadable unused YouTube clip passed the music continuity, content, and {MIN_TREND_SECONDS}–{max_duration} second filters."
-        " Supply a public video with --url to choose the source directly."
+        raise TrendUnavailable(f"Chưa tìm được video có lời tiếng Việt kèm mốc thời gian{subject}. "
+                               "Thử dán link của một bản có phụ đề hoặc kèm tệp LRC/SRT của đúng bản nhạc.")
+    raise TrendUnavailable(
+        f"YouTube không cung cấp bản nhạc chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây."
+    )
+
+
+def _find_soundcloud_trend(
+    used: set[str], ffmpeg: str, songs: list[str], archetype: str, *, prefer_short: bool,
+) -> DiscoveredTrend:
+    """Try public, complete recordings when anonymous YouTube discovery fails."""
+    max_duration = MAX_STANDARD_TREND_SECONDS if prefer_short else MAX_TREND_SECONDS
+    preferred_min, preferred_max = PREFERRED_STANDARD_SECONDS
+    seen = set(used)
+    fingerprints = _audio_history()
+    now = datetime.now(UTC)
+    deferred: list[tuple[TrendTrack, str, str]] = []
+
+    def candidates() -> Iterator[tuple[TrendTrack, str, str]]:
+        topics = [*(f"{song} remix tiktok" for song in songs), *SOUNDCLOUD_TOPICS]
+        with YoutubeDL({**YTDLP_OPTIONS, "extract_flat": "in_playlist", "skip_download": True}) as search:
+            for topic in topics:
+                try:
+                    result = search.extract_info(f"scsearch30:{topic}", download=False)
+                    entries = list((result or {}).get("entries") or ())
+                except (DownloadError, OSError) as exc:
+                    logger.warning("SoundCloud search failed for %r (%s).", topic, type(exc).__name__)
+                    continue
+                ranked: list[tuple[float, TrendTrack, str]] = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    track_id = entry.get("id")
+                    url = entry.get("webpage_url") or entry.get("url")
+                    duration = entry.get("duration")
+                    if (not isinstance(track_id, str) or not re.fullmatch(r"[0-9]{1,30}", track_id)
+                            or not isinstance(url, str) or not url.startswith("https://soundcloud.com/")
+                            or not isinstance(duration, (int, float)) or not MIN_TREND_SECONDS <= duration <= max_duration
+                            or f"soundcloud:{track_id}" in seen or _non_music_rejection(entry)):
+                        continue
+                    try:
+                        track = _track_from_info({**entry, "id": f"soundcloud:{track_id}"})
+                    except (AttributeError, ValidationError):
+                        continue
+                    seen.add(track.video_id)
+                    ranked.append((_trend_score(track, topic=topic, now=now, archetype=archetype, tags=_tags(entry)), track, url))
+                logger.info("SoundCloud search for %r: %d results, %d candidates.", topic, len(entries), len(ranked))
+                for _, track, url in sorted(ranked, key=lambda item: (-item[0], item[1].video_id)):
+                    if prefer_short and not preferred_min <= (track.duration or 0) <= preferred_max:
+                        deferred.append((track, url, topic))
+                    else:
+                        yield track, url, topic
+
+    for track, url, topic in chain(candidates(), deferred):
+        try:
+            audio_path, info = _download_audio(url, ffmpeg, short_trend=True)
+            if f"soundcloud:{info.get('id')}" != track.video_id:
+                continue
+            duration = soundfile.info(audio_path).duration
+            if not MIN_TREND_SECONDS <= duration <= max_duration or duration + 1 < info["duration"]:
+                logger.info("Skipped %s because the recording is incomplete or outside the duration limit.", track.video_id)
+                continue
+            if has_disruptive_audio_gaps(audio_path):
+                logger.info("Skipped %s because its recording has sustained gaps.", track.video_id)
+                continue
+            fingerprint = fingerprint_excerpt(audio_path)
+        except (*MEDIA_ERRORS, ValueError) as exc:
+            logger.warning("Could not download or inspect %s (%s).", track.video_id, type(exc).__name__)
+            continue
+        if any(excerpts_match(fingerprint, known) for known in fingerprints.values()):
+            logger.info("Skipped %s because its audio matches a delivered recording.", track.video_id)
+            continue
+        return DiscoveredTrend(SOUNDCLOUD_FALLBACK, url, track.model_copy(update={"duration": duration}),
+                               audio_path, info, topic=topic, fingerprint=tuple(fingerprint))
+    raise TrendUnavailable(
+        f"SoundCloud không cung cấp bản nhạc chưa dùng đạt bộ lọc {MIN_TREND_SECONDS}–{max_duration} giây."
     )
 
 
@@ -609,8 +741,17 @@ def _find_trend(
     songs = [] if song_name else hunt_tiktok_vietnam_trends()
     if not songs and not song_name:
         logger.info("No public Creative Center song titles available. Searching YouTube with Vietnamese music keywords.")
-    trend = _find_youtube_trend(used, ffmpeg, songs, archetype, song_name=song_name, require_lyrics=require_lyrics,
-                                prefer_short=prefer_short)
+    try:
+        trend = _find_youtube_trend(used, ffmpeg, songs, archetype, song_name=song_name, require_lyrics=require_lyrics,
+                                    prefer_short=prefer_short)
+    except TrendUnavailable as youtube_error:
+        if song_name or require_lyrics:
+            raise
+        logger.info("%s Đang tự tìm bản nhạc công khai trên SoundCloud.", youtube_error)
+        try:
+            trend = _find_soundcloud_trend(used, ffmpeg, songs, archetype, prefer_short=prefer_short)
+        except TrendUnavailable as fallback_error:
+            raise TrendUnavailable(f"{youtube_error} {fallback_error}") from None
     logger.info("Trend source: %s. Selected %s with %d views.", trend.source, trend.track.video_id,
                 trend.track.view_count)
     return trend

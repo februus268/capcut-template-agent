@@ -195,6 +195,53 @@ class PublishingTests(unittest.TestCase):
             result = trend_hunter._find_youtube_trend(set(), "ffmpeg", [], prefer_short=True)
         self.assertEqual(result.audio_path, Path("fallback.mp3"))
 
+    def test_youtube_login_block_during_metadata_tries_soundcloud_without_an_input_link(self):
+        blocked = "Sign in to confirm you’re not a bot."
+        youtube_ids = ("aaaaaaaaaaa", "bbbbbbbbbbb")
+        track_id = "123456789"
+        soundcloud_url = "https://soundcloud.com/example/clean-remix"
+        soundcloud_entry = {"id": track_id, "title": "Nhạc remix 24 giây", "duration": 24.0,
+                            "webpage_url": soundcloud_url}
+        responses = [
+            {"entries": [{"id": key, "title": "Nhạc remix", "duration": 24} for key in youtube_ids]},
+            trend_hunter.DownloadError(blocked),
+            trend_hunter.DownloadError(blocked),
+            {"entries": [
+                {**soundcloud_entry, "id": "555", "title": "Nhạc remix quảng cáo"},
+                {**soundcloud_entry, "id": "999", "duration": 61},
+                {**soundcloud_entry, "id": "888"},
+                soundcloud_entry,
+            ]},
+        ]
+        with (
+            patch.object(trend_hunter, "hunt_tiktok_vietnam_trends", return_value=[]),
+            patch.object(trend_hunter, "_processed_ids", return_value={"soundcloud:888"}),
+            patch.object(trend_hunter, "_audio_history", return_value={}),
+            patch.object(trend_hunter, "YoutubeDL") as youtube_dl,
+            patch.object(trend_hunter, "_download_audio", return_value=(Path("trend.mp3"), soundcloud_entry)) as download,
+            patch.object(trend_hunter.soundfile, "info", return_value=Mock(duration=24.0)),
+            patch.object(trend_hunter, "has_disruptive_audio_gaps", return_value=False),
+            patch.object(trend_hunter, "fingerprint_excerpt", return_value=[123]),
+        ):
+            extract = youtube_dl.return_value.__enter__.return_value.extract_info
+            extract.side_effect = responses
+            result = trend_hunter._find_trend("ffmpeg", prefer_short=True)
+        self.assertEqual((result.source, result.track.video_id, result.fingerprint),
+                         (trend_hunter.SOUNDCLOUD_FALLBACK, f"soundcloud:{track_id}", (123,)))
+        self.assertTrue(extract.call_args.args[0].startswith("scsearch"))
+        download.assert_called_once_with(soundcloud_url, "ffmpeg", short_trend=True)
+
+    def test_youtube_login_block_does_not_replace_a_requested_lyric_recording(self):
+        with (
+            patch.object(trend_hunter, "_processed_ids", return_value=set()),
+            patch.object(trend_hunter, "_find_youtube_trend",
+                         side_effect=trend_hunter.YouTubeAccessBlocked("Metadata requires login")),
+            patch.object(trend_hunter, "_find_soundcloud_trend") as fallback,
+        ):
+            with self.assertRaises(trend_hunter.YouTubeAccessBlocked):
+                trend_hunter._find_trend("ffmpeg", song_name="Bài đã chọn", require_lyrics=True)
+        fallback.assert_not_called()
+
     def test_automatic_music_filter_skips_tutorials_before_details_and_download(self):
         tutorial = {
             "id": "rX6Tne6jZao", "duration": 64,
